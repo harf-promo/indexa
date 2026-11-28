@@ -10,6 +10,12 @@
 # anas-platform pattern this otherwise mirrors, would leave most of the actual noise
 # untouched here. Lower caps + grouping cut concurrent PR count; ignore rules cut how
 # often a rebase-triggering push lands a PR that isn't safe to auto-merge unreviewed.
+#
+# Security updates only: every entry below sets `open-pull-requests-limit: 0`, which
+# pauses routine version-update PRs for that ecosystem/directory. Dependabot security
+# updates are unaffected — they use a separate fixed limit (10) that this option does not
+# control, and the `update-types` ignore rules apply only to version updates. To resume
+# routine bumps, restore a non-zero limit on the relevant entry.
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -17,7 +23,7 @@ updates:
     schedule:
       interval: weekly
       day: monday
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 0
     labels:
       - dependencies
     groups:
@@ -51,7 +57,7 @@ updates:
     schedule:
       interval: weekly
       day: monday
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 0
     labels:
       - dependencies
     groups:
@@ -86,7 +92,7 @@ updates:
     schedule:
       interval: weekly
       day: monday
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 0
     labels:
       - dependencies
     groups:
