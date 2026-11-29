@@ -36,21 +36,52 @@ CI uses GitHub-hosted runners (`ci.workflows` in fleet facts). The six workflows
 
 Reusable check that the desktop webview shows no Content-Security-Policy (CSP) violations. Use it after touching `apps/indexa-desktop/tauri.conf.json` (`app.security.csp`), `CONTENT_SECURITY_POLICY_VALUE` in `crates/web/src/lib.rs`, or the web UI's script/style/image/font/fetch sources. The window loads `http://localhost:7620`, so the header from `indexa_web::serve` is the policy in force; the `tauri.conf.json` string must stay identical to it ([CHANGELOG.md](../../CHANGELOG.md), PR #581).
 
-**Synthetic data only.** Never run it against a real index or real files. The desktop app has no data-dir flag and always opens `<data dir>/index.db`, so give it a throwaway `HOME` (check the path with `indexa doctor` under the same `HOME` before indexing). Create 2-3 small made-up text files in a temp folder, e.g. `notes.md` containing "synthetic csp smoke fixture".
+**Synthetic data only.** Never run it against a real index or real files. The desktop app has no data-dir flag and always opens `<data dir>/index.db` under `$HOME`, so the indexing and launch steps run with a throwaway `HOME`. Create 2-3 small made-up text files, e.g. `notes.md` containing "synthetic csp smoke fixture".
 
-**Physical Mac UI acceptance is owner-run.** An agent or CI run must not launch the app on owner hardware; without the owner's run, the UI items below are `not run`.
+**Never run `cargo` with the throwaway `HOME`.** On a rustup install, `cargo` is a proxy that looks for the toolchain under `$HOME/.rustup`; with a scratch `HOME` it fails before building. So build first with the normal environment, then run only the already-built binaries with `HOME` overridden for that one command.
 
-```bash
-export HOME="$(mktemp -d)"            # throwaway index + config
-FIX="$(mktemp -d)"; echo "synthetic csp smoke fixture" > "$FIX/notes.md"
-cargo run -p indexa -- scan "$FIX" && cargo run -p indexa -- deep "$FIX"
-cargo run --manifest-path apps/indexa-desktop/Cargo.toml   # debug build; Inspector available
+**Physical Mac UI acceptance is owner-run.** An agent or CI run must not launch the app on owner hardware; without the owner's run, the UI items below are `not run`. Prerequisite for step 2: the local embedding model for `indexa deep` is pulled ([local models](operations.md#local-models-required)); if it is not, `deep` fails and search is `not run`.
+
+POSIX `sh` (works in bash and zsh), from the repository root. Part 1 uses your normal `HOME`:
+
+```sh
+cargo build -p indexa && cargo build --manifest-path apps/indexa-desktop/Cargo.toml
+IDX="$PWD/target/debug/indexa"
+APP="$PWD/apps/indexa-desktop/target/debug/indexa-desktop"
+if [ -x "$IDX" ] && [ -x "$APP" ]; then S="$(mktemp -d)"; echo "scratch HOME: $S"
+else echo "STOP: a built binary is missing; do not continue"; fi
+```
+
+Part 2 runs in a subshell, so a `STOP` ends it without closing your terminal. Every command gets the scratch `HOME` and nothing else changes:
+
+```sh
+(
+  set -eu
+  run() { HOME="$S" "$@"; }
+  # STOP unless doctor reports the config file and the index under the scratch dir.
+  # (A fresh scratch dir has no index yet, so doctor prints "No index found at <path>".)
+  out="$(run "$IDX" doctor 2>&1 || true)"
+  for pat in '^  File ' 'No index found at'; do
+    printf '%s\n' "$out" | grep -e "$pat" | grep -qF "$S" \
+      || { echo "STOP: doctor '$pat' path is not under $S - do not scan"; exit 1; }
+  done
+  FIX="$S/fixture"; mkdir "$FIX"
+  echo "synthetic csp smoke fixture" > "$FIX/notes.md"
+  run "$IDX" scan "$FIX"
+  run "$IDX" deep "$FIX"
+)
+```
+
+Owner launches the app with the same scratch `HOME` (`S` from part 1, same shell). Remove `$S` when finished:
+
+```sh
+HOME="$S" "$APP"    # debug build; Inspector available
 ```
 
 1. **Launch** the app; confirm the window renders the UI (no blank page).
 2. **Search** for `synthetic csp smoke fixture`; confirm results appear.
 3. **Open a result**; confirm the detail view loads.
-4. Open the Web Inspector console (right-click, Inspect Element) and read every message from launch through step 3. Optionally cross-check a plain browser with `cargo run -p indexa -- serve` at http://localhost:7620.
+4. Open the Web Inspector console (right-click, Inspect Element) and read every message from launch through step 3. Optionally cross-check a plain browser with `HOME="$S" "$IDX" serve` at http://localhost:7620.
 
 **Classify each run's evidence as exactly one of:**
 
