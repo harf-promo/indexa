@@ -181,7 +181,9 @@ enum PollBaseline {
     Indexed(String),
     ProtectedEmpty(Option<String>),
     // The change that ended a deferral must still be retried if the refresh fails.
-    RetryAfterProtection,
+    RetryAfterProtection(Option<String>),
+    // A fallback refresh after protection did not have a Git fingerprint to compare.
+    AwaitingGit,
 }
 
 async fn poll_root(
@@ -200,7 +202,8 @@ async fn poll_root(
             return;
         }
         (PollBaseline::ProtectedEmpty(_), _) => "changed after a protected scan",
-        (PollBaseline::RetryAfterProtection, _) => "retrying after a protected scan",
+        (PollBaseline::RetryAfterProtection(_), _) => "retrying after a protected scan",
+        (PollBaseline::AwaitingGit, Some(_)) => "Git became available after a fallback refresh",
         (PollBaseline::Indexed(previous), Some(current)) if previous != current => {
             "changed (HEAD moved or tree dirty)"
         }
@@ -220,24 +223,27 @@ async fn poll_root(
 
     println!("git-poll: {root} {reason} — refreshing.");
     match refresh.await {
-        Ok(()) => {
-            if let Some(hash) = hash {
-                *baseline = PollBaseline::Indexed(hash);
-            } else if matches!(
-                baseline,
-                PollBaseline::ProtectedEmpty(_) | PollBaseline::RetryAfterProtection
-            ) {
-                *baseline = PollBaseline::Unseen;
+        Ok(()) => match (hash, &mut *baseline) {
+            (Some(hash), _) => *baseline = PollBaseline::Indexed(hash),
+            (
+                None,
+                PollBaseline::ProtectedEmpty(previous)
+                | PollBaseline::RetryAfterProtection(previous),
+            ) => {
+                *baseline = previous
+                    .take()
+                    .map_or(PollBaseline::AwaitingGit, PollBaseline::Indexed);
             }
-        }
+            (None, _) => {}
+        },
         Err(e) if e.is::<ProtectedEmptyRoot>() => {
             eprintln!("git-poll: deferred refresh for {root}: {e:#}");
             *baseline = PollBaseline::ProtectedEmpty(hash);
         }
         Err(e) => {
             eprintln!("git-poll: failed to refresh {root}: {e:#}");
-            if matches!(baseline, PollBaseline::ProtectedEmpty(_)) {
-                *baseline = PollBaseline::RetryAfterProtection;
+            if let PollBaseline::ProtectedEmpty(previous) = baseline {
+                *baseline = PollBaseline::RetryAfterProtection(previous.take());
             }
             // Keep the previous baseline so a real failure is retried on the next poll.
         }
@@ -635,6 +641,76 @@ mod tests {
             })
             .await;
             assert_eq!(attempts, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_fallback_remembers_git_observation_after_protection() {
+        use indexa_core::walker::ensure_walked_root_not_emptied;
+
+        for change_head in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("repo");
+            std::fs::create_dir(&root).unwrap();
+            run(&root, &["init", "-q"]);
+            run(&root, &["config", "user.email", "t@example.com"]);
+            run(&root, &["config", "user.name", "t"]);
+            run(&root, &["config", "commit.gpgsign", "false"]);
+            run(&root, &["commit", "-qm", "init", "--allow-empty"]);
+            let cfg = Config::default();
+            let db_path = tmp.path().join("index.db");
+            let root_str = root.to_str().unwrap();
+            seed_root_with_indexed_at(&db_path, &root, 1);
+            let mut baseline = PollBaseline::default();
+            let mut attempts = 0;
+            let first_git = git_state_hash(&root).unwrap();
+            poll_root(&db_path, root_str, &mut baseline, &cfg, async {
+                attempts += 1;
+                ensure_walked_root_not_emptied(&root, 1, 1)
+            })
+            .await;
+            poll_root(&db_path, root_str, &mut baseline, &cfg, async {
+                panic!("the unchanged empty root should defer");
+            })
+            .await;
+            assert_eq!(attempts, 1);
+
+            let git_dir = root.join(".git");
+            let moved_git = tmp.path().join("saved-git");
+            std::fs::rename(&git_dir, &moved_git).unwrap();
+            std::fs::write(root.join("a.rs"), "fn main() {}").unwrap();
+            assert!(git_state_hash(&root).is_none());
+            poll_root(&db_path, root_str, &mut baseline, &cfg, async {
+                attempts += 1;
+                seed_root_with_indexed_at(&db_path, &root, now_unix());
+                Ok(())
+            })
+            .await;
+            assert_eq!(attempts, 2);
+            assert!(!root_is_stale(&db_path, root_str));
+            poll_root(&db_path, root_str, &mut baseline, &cfg, async {
+                panic!("the successful interval fallback should leave a fresh index");
+            })
+            .await;
+
+            std::fs::rename(&moved_git, &git_dir).unwrap();
+            if change_head {
+                run(&root, &["add", "a.rs"]);
+                run(&root, &["commit", "-qm", "changed revision"]);
+            }
+            assert_eq!(git_state_hash(&root).unwrap() != first_git, change_head);
+            for _ in 0..2 {
+                poll_root(&db_path, root_str, &mut baseline, &cfg, async {
+                    attempts += 1;
+                    Ok(())
+                })
+                .await;
+            }
+            assert_eq!(
+                attempts,
+                2 + usize::from(change_head),
+                "changed HEAD after fallback: {change_head}"
+            );
         }
     }
 

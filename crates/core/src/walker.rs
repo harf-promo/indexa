@@ -837,12 +837,23 @@ pub struct ProtectedEmptyRoot {
 /// Returns [`ProtectedEmptyRoot`] when `root` is a directory, the walk saw only the root itself
 /// (`entries_seen <= 1`), and the index still has rows below it. A genuinely emptied directory
 /// is refused too: drop it explicitly with `indexa rm -r`.
+/// A non-directory is also refused when the index holds descendants, since a replacement file
+/// cannot establish what happened to the indexed directory.
 pub fn ensure_walked_root_not_emptied(
     root: &Path,
     entries_seen: usize,
     indexed_descendants: usize,
 ) -> anyhow::Result<()> {
-    if entries_seen <= 1 && indexed_descendants > 0 && root.is_dir() {
+    if indexed_descendants == 0 {
+        return Ok(());
+    }
+    if !root.is_dir() {
+        anyhow::bail!(
+            "{} is no longer a directory but the index still holds {indexed_descendants} entries under it",
+            root.display()
+        );
+    }
+    if entries_seen <= 1 {
         return Err(ProtectedEmptyRoot {
             root: root.to_path_buf(),
             indexed_descendants,
@@ -1563,10 +1574,13 @@ mod tests {
         // Nothing indexed below, or a real walk: fine.
         ensure_walked_root_not_emptied(dir.path(), 1, 0).unwrap();
         ensure_walked_root_not_emptied(dir.path(), 4, 5).unwrap();
-        // A file root has no descendants to lose.
+        // A file root is safe only when it has no indexed descendants to lose.
         let file = dir.path().join("a.txt");
         std::fs::write(&file, "x").unwrap();
-        ensure_walked_root_not_emptied(&file, 1, 5).unwrap();
+        ensure_walked_root_not_emptied(&file, 1, 0).unwrap();
+        let err = ensure_walked_root_not_emptied(&file, 1, 5).unwrap_err();
+        assert!(err.to_string().contains("no longer a directory"));
+        assert!(!err.is::<ProtectedEmptyRoot>());
     }
 
     #[test]
