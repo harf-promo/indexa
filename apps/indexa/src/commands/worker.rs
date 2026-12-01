@@ -2,12 +2,15 @@ use anyhow::Result;
 use indexa_core::{
     config::{parse_reindex_interval, Config},
     store::Store,
+    walker::ProtectedEmptyRoot,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::cmd_index;
 use super::helpers::{now_unix, require_index_db, select_summary_models};
+use super::scan::root_still_walks_empty;
 
 /// Default re-index interval when `--auto-reindex` is passed but `[scan] auto_reindex`
 /// is `off`/unset — a week is a sane "keep it fresh" cadence without being aggressive.
@@ -171,14 +174,86 @@ fn root_is_stale(db_path: &Path, root: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 3.3 — continuous git-poll auto-freshness: for each indexed root, watch its git state
-/// (HEAD + tracked-tree dirtiness) at an adaptive interval and re-index on change; a
-/// non-git root falls back to the same interval-based staleness check as the default mode.
-/// Runs forever (the caller spawns this as a background task alongside the queue-draining
-/// workers) — a per-root failure only warns, and the change is retried on the NEXT poll
-/// since the baseline only advances on a successful reindex (never silently lost).
+#[derive(Default)]
+enum PollBaseline {
+    #[default]
+    Unseen,
+    Indexed(String),
+    ProtectedEmpty(Option<String>),
+    // The change that ended a deferral must still be retried if the refresh fails.
+    RetryAfterProtection(Option<String>),
+    // A fallback refresh after protection did not have a Git fingerprint to compare.
+    AwaitingGit,
+}
+
+async fn poll_root(
+    db_path: &Path,
+    root: &str,
+    baseline: &mut PollBaseline,
+    cfg: &Config,
+    refresh: impl std::future::Future<Output = Result<()>>,
+) {
+    let path = Path::new(root);
+    let hash = git_state_hash(path);
+    let reason = match (&*baseline, &hash) {
+        (PollBaseline::ProtectedEmpty(previous), _)
+            if *previous == hash && root_still_walks_empty(path, cfg).unwrap_or(false) =>
+        {
+            return;
+        }
+        (PollBaseline::ProtectedEmpty(_), _) => "changed after a protected scan",
+        (PollBaseline::RetryAfterProtection(_), _) => "retrying after a protected scan",
+        (PollBaseline::AwaitingGit, Some(_)) => "Git became available after a fallback refresh",
+        (PollBaseline::Indexed(previous), Some(current)) if previous != current => {
+            "changed (HEAD moved or tree dirty)"
+        }
+        (PollBaseline::Indexed(_), Some(_)) => return,
+        // A stale root can have changed while the worker was down. Refresh it before
+        // adopting the first git observation as the baseline.
+        (PollBaseline::Unseen, Some(_)) if root_is_stale(db_path, root) => {
+            "stale on worker start (before establishing a baseline)"
+        }
+        (PollBaseline::Unseen, Some(current)) => {
+            *baseline = PollBaseline::Indexed(current.clone());
+            return;
+        }
+        (_, None) if root_is_stale(db_path, root) => "stale (interval fallback)",
+        (_, None) => return,
+    };
+
+    println!("git-poll: {root} {reason} — refreshing.");
+    match refresh.await {
+        Ok(()) => match (hash, &mut *baseline) {
+            (Some(hash), _) => *baseline = PollBaseline::Indexed(hash),
+            (
+                None,
+                PollBaseline::ProtectedEmpty(previous)
+                | PollBaseline::RetryAfterProtection(previous),
+            ) => {
+                *baseline = previous
+                    .take()
+                    .map_or(PollBaseline::AwaitingGit, PollBaseline::Indexed);
+            }
+            (None, _) => {}
+        },
+        Err(e) if e.is::<ProtectedEmptyRoot>() => {
+            eprintln!("git-poll: deferred refresh for {root}: {e:#}");
+            *baseline = PollBaseline::ProtectedEmpty(hash);
+        }
+        Err(e) => {
+            eprintln!("git-poll: failed to refresh {root}: {e:#}");
+            if let PollBaseline::ProtectedEmpty(previous) = baseline {
+                *baseline = PollBaseline::RetryAfterProtection(previous.take());
+            }
+            // Keep the previous baseline so a real failure is retried on the next poll.
+        }
+    }
+}
+
+/// Watch indexed git roots at an adaptive interval. Non-git roots use the staleness check.
+/// A protected-empty refusal defers only that observation, leaving other errors retryable.
 async fn run_git_poll(db_path: PathBuf, cfg: Config) {
-    let mut baselines: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut baselines = HashMap::new();
     loop {
         let snapshot = Store::open(&db_path).and_then(|store| {
             let roots = store.root_paths()?;
@@ -194,79 +269,30 @@ async fn run_git_poll(db_path: PathBuf, cfg: Config) {
             }
         };
 
-        for root in &roots {
-            match git_state_hash(Path::new(root)) {
-                Some(hash) => {
-                    // On a KNOWN baseline, a hash mismatch means the root changed. On NO
-                    // baseline (first time this root is seen since the worker started —
-                    // including the very first poll), don't silently adopt whatever git
-                    // state exists RIGHT NOW as "nothing changed": a change made while the
-                    // worker was down would then never be detected or reindexed. Mirror the
-                    // non-git arm's staleness sweep instead — if the persisted index itself
-                    // hasn't been refreshed within DEFAULT_REINDEX_SECS, treat this first
-                    // poll as a change so it gets one reindex before the baseline is
-                    // established. (`stale_roots` still skips never-deep-indexed roots, same
-                    // as the non-git arm, so those keep seeding silently — that's existing,
-                    // intended behavior, not a gap.)
-                    let (should_reindex, reason) = match baselines.get(root) {
-                        Some(prev) if *prev != hash => (true, "changed (HEAD moved or tree dirty)"),
-                        Some(_) => (false, ""),
-                        None if root_is_stale(&db_path, root) => (
-                            true,
-                            "stale on worker start (before establishing a baseline)",
-                        ),
-                        None => (false, ""),
-                    };
-                    if should_reindex {
-                        println!("git-poll: {root} {reason} — refreshing.");
-                        match cmd_index(
-                            vec![root.clone()],
-                            None,
-                            None, // defer to [describer] mode
-                            None,
-                            false,
-                            false,
-                            true,
-                            &cfg,
-                        )
-                        .await
-                        {
-                            Ok(()) => {
-                                baselines.insert(root.clone(), hash);
-                            }
-                            Err(e) => {
-                                eprintln!("git-poll: failed to refresh {root}: {e:#}");
-                                // Baseline NOT advanced — the same change is detected and
-                                // retried on the next poll.
-                            }
-                        }
-                    } else {
-                        baselines.entry(root.clone()).or_insert(hash);
-                    }
-                }
-                None => {
-                    // Non-git root: fall back to the existing interval-based staleness check.
-                    if root_is_stale(&db_path, root) {
-                        if let Err(e) = cmd_index(
-                            vec![root.clone()],
-                            None,
-                            None, // defer to [describer] mode
-                            None,
-                            false,
-                            false,
-                            true,
-                            &cfg,
-                        )
-                        .await
-                        {
-                            eprintln!(
-                                "git-poll (interval fallback): failed to refresh {root}: {e:#}"
-                            );
-                        }
-                    }
-                }
-            }
+        let mut current = HashMap::with_capacity(roots.len());
+        for root in roots {
+            let mut baseline = baselines.remove(&root).unwrap_or_default();
+            poll_root(
+                &db_path,
+                &root,
+                &mut baseline,
+                &cfg,
+                cmd_index(
+                    vec![root.clone()],
+                    None,
+                    None, // defer to [describer] mode
+                    None,
+                    false,
+                    false,
+                    true,
+                    &cfg,
+                ),
+            )
+            .await;
+            current.insert(root, baseline);
         }
+        // Forget roots removed from the index. A later addition is a new observation.
+        baselines = current;
 
         let interval = git_poll_interval_secs(entry_count);
         tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
@@ -529,17 +555,176 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn protected_poll_defers_until_revision_or_root_visibility_changes() {
+        use indexa_core::walker::ensure_walked_root_not_emptied;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        run(&root, &["init", "-q"]);
+        run(&root, &["config", "user.email", "t@example.com"]);
+        run(&root, &["config", "user.name", "t"]);
+        run(&root, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(root.join("a.rs"), "fn main() {}").unwrap();
+        run(&root, &["add", "a.rs"]);
+        run(&root, &["commit", "-qm", "init"]);
+        let ignore = root.join(".indexaignore");
+        std::fs::write(&ignore, "/a.rs\n/.indexaignore\n").unwrap();
+        let cfg = Config::default();
+        let db_path = tmp.path().join("index.db");
+        let root_str = root.to_str().unwrap();
+        seed_root_with_indexed_at(&db_path, &root, 1);
+        assert!(root_is_stale(&db_path, root_str));
+        let mut baseline = PollBaseline::default();
+        let mut attempts = 0;
+
+        for (poll, expected) in [1, 1, 1, 2, 2].into_iter().enumerate() {
+            if poll == 3 {
+                run(&root, &["commit", "-qm", "revision only", "--allow-empty"]);
+            }
+            poll_root(&db_path, root_str, &mut baseline, &cfg, async {
+                attempts += 1;
+                ensure_walked_root_not_emptied(&root, 1, 1)
+            })
+            .await;
+            assert_eq!(attempts, expected);
+        }
+
+        let hash = git_state_hash(&root);
+        std::fs::write(ignore, "/.indexaignore\n").unwrap();
+        assert_eq!(git_state_hash(&root), hash, "only the ignore rule changed");
+        // A genuine failure during recovery must keep retrying on the same revision.
+        for expected in [3, 4] {
+            poll_root(&db_path, root_str, &mut baseline, &cfg, async {
+                attempts += 1;
+                anyhow::bail!("transient scan write failure")
+            })
+            .await;
+            assert_eq!(attempts, expected);
+        }
+        poll_root(&db_path, root_str, &mut baseline, &cfg, async { Ok(()) }).await;
+        poll_root(&db_path, root_str, &mut baseline, &cfg, async {
+            panic!("a successful refresh should establish the baseline");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn non_git_poll_retries_missing_root_after_protection() {
+        use indexa_core::walker::{ensure_walked_root_not_emptied, ensure_walked_root_present};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("empty");
+        std::fs::create_dir(&root).unwrap();
+        let cfg = Config::default();
+        let db_path = tmp.path().join("index.db");
+        let root_str = root.to_str().unwrap();
+        seed_root_with_indexed_at(&db_path, &root, 1);
+        assert!(root_is_stale(&db_path, root_str));
+        let mut baseline = PollBaseline::default();
+        poll_root(&db_path, root_str, &mut baseline, &cfg, async {
+            ensure_walked_root_not_emptied(&root, 1, 1)
+        })
+        .await;
+        poll_root(&db_path, root_str, &mut baseline, &cfg, async {
+            panic!("an unchanged empty directory should defer another refresh");
+        })
+        .await;
+
+        std::fs::remove_dir(&root).unwrap();
+        let mut attempts = 0;
+        for expected in [1, 2] {
+            poll_root(&db_path, root_str, &mut baseline, &cfg, async {
+                attempts += 1;
+                ensure_walked_root_present(&root, 0)
+            })
+            .await;
+            assert_eq!(attempts, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn successful_fallback_remembers_git_observation_after_protection() {
+        use indexa_core::walker::ensure_walked_root_not_emptied;
+
+        for change_head in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("repo");
+            std::fs::create_dir(&root).unwrap();
+            run(&root, &["init", "-q"]);
+            run(&root, &["config", "user.email", "t@example.com"]);
+            run(&root, &["config", "user.name", "t"]);
+            run(&root, &["config", "commit.gpgsign", "false"]);
+            run(&root, &["commit", "-qm", "init", "--allow-empty"]);
+            let cfg = Config::default();
+            let db_path = tmp.path().join("index.db");
+            let root_str = root.to_str().unwrap();
+            seed_root_with_indexed_at(&db_path, &root, 1);
+            let mut baseline = PollBaseline::default();
+            let mut attempts = 0;
+            let first_git = git_state_hash(&root).unwrap();
+            poll_root(&db_path, root_str, &mut baseline, &cfg, async {
+                attempts += 1;
+                ensure_walked_root_not_emptied(&root, 1, 1)
+            })
+            .await;
+            poll_root(&db_path, root_str, &mut baseline, &cfg, async {
+                panic!("the unchanged empty root should defer");
+            })
+            .await;
+            assert_eq!(attempts, 1);
+
+            let git_dir = root.join(".git");
+            let moved_git = tmp.path().join("saved-git");
+            std::fs::rename(&git_dir, &moved_git).unwrap();
+            std::fs::write(root.join("a.rs"), "fn main() {}").unwrap();
+            assert!(git_state_hash(&root).is_none());
+            poll_root(&db_path, root_str, &mut baseline, &cfg, async {
+                attempts += 1;
+                seed_root_with_indexed_at(&db_path, &root, now_unix());
+                Ok(())
+            })
+            .await;
+            assert_eq!(attempts, 2);
+            assert!(!root_is_stale(&db_path, root_str));
+            poll_root(&db_path, root_str, &mut baseline, &cfg, async {
+                panic!("the successful interval fallback should leave a fresh index");
+            })
+            .await;
+
+            std::fs::rename(&moved_git, &git_dir).unwrap();
+            if change_head {
+                run(&root, &["add", "a.rs"]);
+                run(&root, &["commit", "-qm", "changed revision"]);
+            }
+            assert_eq!(git_state_hash(&root).unwrap() != first_git, change_head);
+            for _ in 0..2 {
+                poll_root(&db_path, root_str, &mut baseline, &cfg, async {
+                    attempts += 1;
+                    Ok(())
+                })
+                .await;
+            }
+            assert_eq!(
+                attempts,
+                2 + usize::from(change_head),
+                "changed HEAD after fallback: {change_head}"
+            );
+        }
+    }
+
     /// Seed a root dir entry + one chunk under it, then backdate the chunk's
     /// `indexed_at` via a raw connection to the same file — `ChunkRecord`/`Store`
     /// don't expose that column, it's always DB-defaulted to `unixepoch()` at
     /// insert time, so a fresh `Store::open` + `upsert_chunks` can only produce
     /// "just indexed", never "stale".
-    fn seed_root_with_indexed_at(db_path: &std::path::Path, root: &str, indexed_at: i64) {
+    fn seed_root_with_indexed_at(db_path: &Path, root: &Path, indexed_at: i64) {
         {
             let mut store = Store::open(db_path).unwrap();
             store
                 .upsert_entries(&[indexa_core::walker::Entry {
-                    path: std::path::PathBuf::from(root),
+                    path: root.to_path_buf(),
                     kind: indexa_core::walker::EntryKind::Dir,
                     size: 0,
                     modified: None,
@@ -549,7 +734,7 @@ mod tests {
                 .unwrap();
             store
                 .upsert_chunks(&[indexa_core::store::ChunkRecord {
-                    entry_path: format!("{root}/a.rs"),
+                    entry_path: root.join("a.rs").to_string_lossy().into_owned(),
                     seq: 0,
                     heading: String::new(),
                     text: "fn main() {}".into(),
@@ -572,10 +757,11 @@ mod tests {
     fn root_is_stale_true_when_last_indexed_past_the_default_window() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("idx.db");
+        let root = dir.path().join("proj");
         let old = now_unix() - DEFAULT_REINDEX_SECS as i64 - 100;
-        seed_root_with_indexed_at(&db_path, "/proj", old);
+        seed_root_with_indexed_at(&db_path, &root, old);
         assert!(
-            root_is_stale(&db_path, "/proj"),
+            root_is_stale(&db_path, root.to_str().unwrap()),
             "content indexed well past DEFAULT_REINDEX_SECS ago must count as stale"
         );
     }
@@ -584,9 +770,10 @@ mod tests {
     fn root_is_stale_false_when_recently_indexed() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("idx.db");
-        seed_root_with_indexed_at(&db_path, "/proj", now_unix());
+        let root = dir.path().join("proj");
+        seed_root_with_indexed_at(&db_path, &root, now_unix());
         assert!(
-            !root_is_stale(&db_path, "/proj"),
+            !root_is_stale(&db_path, root.to_str().unwrap()),
             "content indexed just now must not count as stale"
         );
     }
