@@ -1,11 +1,12 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use indexa_core::{
     config::Config,
     store::Store,
     walker::{
-        ensure_walked_root_not_emptied, ensure_walked_root_present, walk_streaming, WalkConfig,
+        ensure_walked_root_not_emptied, ensure_walked_root_present, walk_streaming,
+        ProtectedEmptyRoot, WalkConfig,
     },
 };
 
@@ -20,35 +21,69 @@ pub(crate) async fn cmd_scan(paths: Vec<String>, all: bool, yes: bool, cfg: &Con
     }
     let db_path = index_db_path()?;
     let mut store = Store::open(&db_path)?;
-    let walk_cfg = WalkConfig {
+    let mut skipped = scan_roots(&mut store, &roots, &scan_walk_config(cfg))?;
+
+    println!("\nIndex saved to {}", db_path.display());
+    println!("Run `indexa map` to see a summary.");
+    println!("Run `indexa deep <path>` to parse and embed file contents.");
+    if !skipped.is_empty() {
+        let list: Vec<String> = skipped
+            .iter()
+            .map(|(r, _)| r.display().to_string())
+            .collect();
+        let summary = format!(
+            "{} root(s) skipped because they are missing, unreadable, or walked empty while the index still holds entries under them (index left untouched): {}",
+            skipped.len(),
+            list.join(", ")
+        );
+        // The worker refreshes one root at a time. Never classify a mixed refusal as
+        // protected-empty, since a missing or unreadable root still needs a retry.
+        if let Some((_, cause)) = skipped.pop() {
+            if skipped.is_empty() && cause.is::<ProtectedEmptyRoot>() {
+                return Err(cause.context(summary));
+            }
+        }
+        anyhow::bail!(summary);
+    }
+    Ok(())
+}
+
+fn scan_walk_config(cfg: &Config) -> WalkConfig {
+    WalkConfig {
         respect_gitignore: cfg.scan.respect_gitignore,
         ignore: cfg.scan.ignore.clone(),
         include_sensitive: cfg.scan.include_sensitive,
         threads: cfg.scan.threads,
         custom_ignore: cfg.scan.custom_ignore,
         ..Default::default()
-    };
-
-    let skipped = scan_roots(&mut store, &roots, &walk_cfg)?;
-
-    println!("\nIndex saved to {}", db_path.display());
-    println!("Run `indexa map` to see a summary.");
-    println!("Run `indexa deep <path>` to parse and embed file contents.");
-    if !skipped.is_empty() {
-        let list: Vec<String> = skipped.iter().map(|r| r.display().to_string()).collect();
-        anyhow::bail!(
-            "{} root(s) skipped because they are missing, unreadable, or walked empty while the index still holds entries under them (index left untouched): {}",
-            skipped.len(),
-            list.join(", ")
-        );
     }
-    Ok(())
+}
+
+/// Check whether it is still worth deferring a protected-empty refresh. Any walkable child
+/// clears the deferral, including untracked files and changes to ignore rules outside Git's
+/// fingerprint. Use the same filters as scan with a read-only, one-level walk.
+pub(super) fn root_still_walks_empty(root: &Path, cfg: &Config) -> Result<bool> {
+    let cfg = WalkConfig {
+        max_depth: Some(1),
+        threads: Some(1),
+        ..scan_walk_config(cfg)
+    };
+    let mut count = 0;
+    walk_streaming(root, &cfg, |batch| {
+        count += batch.len();
+        Ok(())
+    })?;
+    ensure_walked_root_present(root, count)?;
+    Ok(count == 1 && root.is_dir())
 }
 
 /// Scan each root into `store` and prune the rows the walk didn't re-see. Returns the roots that
-/// were skipped because they were missing or unreadable — their existing index rows are left
-/// untouched, so an unmounted drive or a transient permission error never wipes a root's index.
-fn scan_roots(store: &mut Store, roots: &[PathBuf], walk_cfg: &WalkConfig) -> Result<Vec<PathBuf>> {
+/// were skipped, along with the prune refusal that kept each root's existing index rows.
+fn scan_roots(
+    store: &mut Store,
+    roots: &[PathBuf],
+    walk_cfg: &WalkConfig,
+) -> Result<Vec<(PathBuf, anyhow::Error)>> {
     // Serialize all roots, including parent/child overlaps, across CLI processes. The lease
     // must precede generation allocation and outlive the final prune (including orphans).
     let _lease = store.scan_lease()?;
@@ -85,7 +120,7 @@ fn scan_roots(store: &mut Store, roots: &[PathBuf], walk_cfg: &WalkConfig) -> Re
                  re-run `indexa scan`, or `indexa rm -r {}` to drop it",
                 root.display()
             );
-            skipped.push(root.clone());
+            skipped.push((root.clone(), e));
             continue;
         }
 
@@ -160,7 +195,9 @@ mod tests {
         std::fs::remove_file(home.join("b.md")).unwrap();
 
         let skipped = scan_roots(&mut store, &roots, &cfg).unwrap();
-        assert_eq!(skipped, vec![drive.clone()]);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].0, drive);
+        assert!(!skipped[0].1.is::<ProtectedEmptyRoot>());
         assert_eq!(
             entries_under(&store, &drive),
             drive_rows,

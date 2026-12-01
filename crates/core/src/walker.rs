@@ -817,26 +817,37 @@ pub fn ensure_walked_root_present(root: &Path, entries_seen: usize) -> anyhow::R
     Ok(())
 }
 
+/// The walk saw an empty directory where the index still has descendants.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{root} walked empty but the index holds {indexed_descendants} entries under it — \
+         it may be an unmounted drive's empty mount point"
+)]
+pub struct ProtectedEmptyRoot {
+    root: PathBuf,
+    indexed_descendants: usize,
+}
+
 /// Second prune guard, for a root that exists and lists fine but walked (almost) empty while the
 /// index holds rows beneath it — e.g. an unmounted drive whose empty mount-point directory is
 /// still there. [`ensure_walked_root_present`] passes that case (the root itself is yielded), so
 /// pruning would wipe the whole subtree. `indexed_descendants` is
 /// `Store::count_descendants(root)` taken before the prune.
 ///
-/// `Err` when `root` is a directory, the walk saw only the root itself (`entries_seen <= 1`), and
-/// the index still has rows below it. A genuinely emptied directory is refused too: drop it
-/// explicitly with `indexa rm -r`.
+/// Returns [`ProtectedEmptyRoot`] when `root` is a directory, the walk saw only the root itself
+/// (`entries_seen <= 1`), and the index still has rows below it. A genuinely emptied directory
+/// is refused too: drop it explicitly with `indexa rm -r`.
 pub fn ensure_walked_root_not_emptied(
     root: &Path,
     entries_seen: usize,
     indexed_descendants: usize,
 ) -> anyhow::Result<()> {
     if entries_seen <= 1 && indexed_descendants > 0 && root.is_dir() {
-        anyhow::bail!(
-            "{} walked empty but the index holds {indexed_descendants} entries under it — \
-             it may be an unmounted drive's empty mount point",
-            root.display()
-        );
+        return Err(ProtectedEmptyRoot {
+            root: root.to_path_buf(),
+            indexed_descendants,
+        }
+        .into());
     }
     Ok(())
 }
