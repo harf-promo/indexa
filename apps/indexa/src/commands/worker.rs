@@ -568,7 +568,8 @@ mod tests {
         let cfg = Config::default();
         let db_path = tmp.path().join("index.db");
         let root_str = root.to_str().unwrap();
-        seed_root_with_indexed_at(&db_path, root_str, 1);
+        seed_root_with_indexed_at(&db_path, &root, 1);
+        assert!(root_is_stale(&db_path, root_str));
         let mut baseline = PollBaseline::default();
         let mut attempts = 0;
 
@@ -613,7 +614,8 @@ mod tests {
         let cfg = Config::default();
         let db_path = tmp.path().join("index.db");
         let root_str = root.to_str().unwrap();
-        seed_root_with_indexed_at(&db_path, root_str, 1);
+        seed_root_with_indexed_at(&db_path, &root, 1);
+        assert!(root_is_stale(&db_path, root_str));
         let mut baseline = PollBaseline::default();
         poll_root(&db_path, root_str, &mut baseline, &cfg, async {
             ensure_walked_root_not_emptied(&root, 1, 1)
@@ -641,12 +643,12 @@ mod tests {
     /// don't expose that column, it's always DB-defaulted to `unixepoch()` at
     /// insert time, so a fresh `Store::open` + `upsert_chunks` can only produce
     /// "just indexed", never "stale".
-    fn seed_root_with_indexed_at(db_path: &std::path::Path, root: &str, indexed_at: i64) {
+    fn seed_root_with_indexed_at(db_path: &Path, root: &Path, indexed_at: i64) {
         {
             let mut store = Store::open(db_path).unwrap();
             store
                 .upsert_entries(&[indexa_core::walker::Entry {
-                    path: std::path::PathBuf::from(root),
+                    path: root.to_path_buf(),
                     kind: indexa_core::walker::EntryKind::Dir,
                     size: 0,
                     modified: None,
@@ -656,7 +658,7 @@ mod tests {
                 .unwrap();
             store
                 .upsert_chunks(&[indexa_core::store::ChunkRecord {
-                    entry_path: format!("{root}/a.rs"),
+                    entry_path: root.join("a.rs").to_string_lossy().into_owned(),
                     seq: 0,
                     heading: String::new(),
                     text: "fn main() {}".into(),
@@ -679,10 +681,11 @@ mod tests {
     fn root_is_stale_true_when_last_indexed_past_the_default_window() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("idx.db");
+        let root = dir.path().join("proj");
         let old = now_unix() - DEFAULT_REINDEX_SECS as i64 - 100;
-        seed_root_with_indexed_at(&db_path, "/proj", old);
+        seed_root_with_indexed_at(&db_path, &root, old);
         assert!(
-            root_is_stale(&db_path, "/proj"),
+            root_is_stale(&db_path, root.to_str().unwrap()),
             "content indexed well past DEFAULT_REINDEX_SECS ago must count as stale"
         );
     }
@@ -691,9 +694,10 @@ mod tests {
     fn root_is_stale_false_when_recently_indexed() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("idx.db");
-        seed_root_with_indexed_at(&db_path, "/proj", now_unix());
+        let root = dir.path().join("proj");
+        seed_root_with_indexed_at(&db_path, &root, now_unix());
         assert!(
-            !root_is_stale(&db_path, "/proj"),
+            !root_is_stale(&db_path, root.to_str().unwrap()),
             "content indexed just now must not count as stale"
         );
     }
