@@ -11,6 +11,8 @@
 //! Deliberate. A boundary **is a string** — a route path, an exported symbol name — and the
 //! string is what has to match. Parsing tells you `save_animation` is a function; only the
 //! literal tells you it answers `POST /api/models/*/animation`.
+//! For a wrapped HTTP call, the language grammar distinguishes intervening comments from
+//! comment markers inside literals. The path and method still come from the source text.
 //!
 //! # What this refuses to do
 //!
@@ -23,6 +25,8 @@
 //! join live elsewhere.
 
 use regex::Regex;
+use std::cell::OnceCell;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -376,12 +380,93 @@ fn first_argument_expression(text: &str, start: usize) -> Option<&str> {
     None
 }
 
+// The grammar identifies real argument trivia, including Rust's nested comments. The
+// existing HTTP patterns still decide which calls and literal spellings are boundaries.
+struct CommentedCall {
+    window: String,
+    literal: Range<usize>,
+    open_end: usize,
+}
+
+fn commented_call(
+    text: &str,
+    language: &str,
+    tree: &OnceCell<Option<tree_sitter::Tree>>,
+    offset: usize,
+    lines: &[&str],
+) -> Option<CommentedCall> {
+    if lines.len() == 1 {
+        return None;
+    }
+    // Include at most three physical lines after the opener, including any method matcher.
+    let last = lines[3.min(lines.len() - 1)];
+    let end = last.as_ptr() as usize - text.as_ptr() as usize + last.len();
+    let window = &text[offset..end];
+    lines[0].match_indices('(').find_map(|(open, _)| {
+        let rest = window[open + 1..].trim_start();
+        if !(rest.starts_with("//") || rest.starts_with("/*") || rest.starts_with('#')) {
+            return None;
+        }
+        let tree = tree
+            .get_or_init(|| {
+                let grammar = match language {
+                    "javascript" => tree_sitter_javascript::LANGUAGE,
+                    "python" => tree_sitter_python::LANGUAGE,
+                    "rust" => tree_sitter_rust::LANGUAGE,
+                    _ => return None,
+                };
+                let mut parser = tree_sitter::Parser::new();
+                parser.set_language(&grammar.into()).ok()?;
+                parser.parse(text, None)
+            })
+            .as_ref()?;
+        let start = offset + open;
+        let paren = tree
+            .root_node()
+            .descendant_for_byte_range(start, start + 1)?;
+        if paren.kind() != "(" {
+            return None;
+        }
+        let mut arg = paren.next_sibling()?;
+        let is_comment = |node: tree_sitter::Node| {
+            matches!(node.kind(), "comment" | "line_comment" | "block_comment")
+        };
+        if !is_comment(arg) {
+            return None;
+        }
+        while is_comment(arg) {
+            if arg.end_byte() > end {
+                return None;
+            }
+            arg = arg.next_sibling()?;
+        }
+        if !matches!(arg.kind(), "string" | "string_literal" | "template_string")
+            || arg.start_position().row == paren.start_position().row
+            || arg.end_byte() > end
+            || arg.has_error()
+            || arg.end_byte() - arg.start_byte() < 2
+        {
+            return None;
+        }
+        let quote = arg.start_byte() - offset;
+        let mut joined = window.to_owned();
+        // Keep byte offsets into the original source valid for raw and continuation checks.
+        joined.replace_range(open + 1..quote, &" ".repeat(quote - open - 1));
+        Some(CommentedCall {
+            window: joined,
+            literal: quote + 1..arg.end_byte() - offset - 1,
+            open_end: start + 1,
+        })
+    })
+}
+
 /// Extract every boundary fragment in one file's text.
 pub fn scan_boundaries(path: &Path, text: &str, language: &str) -> Vec<Boundary> {
     let p = patterns();
     let rel = path.to_string_lossy().replace('\\', "/");
     let mut out = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
+    let syntax = OnceCell::new();
     // Line indices whose `fn` was already reported via a preceding `#[wasm_bindgen]`
     // look-ahead, so the separate `extern "C" fn` matcher below doesn't also report it —
     // `#[wasm_bindgen]\npub extern "C" fn foo() {}` is one export, not two.
@@ -393,15 +478,26 @@ pub fn scan_boundaries(path: &Path, text: &str, language: &str) -> Vec<Boundary>
         // Offset of this line within the original text, so a client call's continuation can be
         // checked past the end of the line the literal itself sits on.
         let line_offset = line.as_ptr() as usize - text.as_ptr() as usize;
+        let wrapped = commented_call(text, language, &syntax, line_offset, &lines[n..]);
+        let mut handled_open_end = None;
 
         for (re, method_group, path_group, side) in &p.http {
-            for caps in re.captures_iter(line) {
+            let extra = wrapped.as_ref().and_then(|call| {
+                re.captures_iter(&call.window).find(|caps| {
+                    caps.get(*path_group)
+                        .is_some_and(|path| path.range() == call.literal)
+                })
+            });
+            for caps in re.captures_iter(line).chain(extra) {
                 let Some(raw_match) = caps.get(*path_group) else {
                     continue;
                 };
                 let raw = raw_match.as_str();
                 if !looks_like_a_path(raw) {
                     continue;
+                }
+                if *side == Side::Consumes && raw_match.start() > line.len() {
+                    handled_open_end = wrapped.as_ref().map(|call| call.open_end);
                 }
                 let method = method_group
                     .and_then(|g| caps.get(g))
@@ -449,6 +545,9 @@ pub fn scan_boundaries(path: &Path, text: &str, language: &str) -> Vec<Boundary>
         for (re, method_group) in &p.http_client_head {
             for caps in re.captures_iter(line) {
                 let head_end = line_offset + caps.get(0).expect("group 0 always matches").end();
+                if handled_open_end == Some(head_end) {
+                    continue;
+                }
                 let arg_start = skip_whitespace(text, head_end);
                 match text.get(arg_start..).and_then(|s| s.chars().next()) {
                     None | Some(')') => continue, // no argument, or the call site is degenerate
@@ -778,6 +877,73 @@ mod tests {
     }
 
     // ── per-language providers ───────────────────────────────────────────────
+
+    #[test]
+    fn wrapped_fetch_skips_only_the_argument_comment() {
+        let src = "fetch('/first');\r\n/* done */ fetch( // café\r\n    'https://example.test/É/*text*/items#tag',\r\n); fetch('/last');";
+        let rows = scan(src, "javascript");
+        assert_eq!(
+            rows.iter()
+                .map(|b| (b.line, b.raw.as_str(), b.key.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (1, "/first", "/first"),
+                (2, "https://example.test/É/*text*/items#tag", "/é/*/items"),
+                (4, "/last", "/last")
+            ]
+        );
+    }
+
+    #[test]
+    fn wrapped_python_decorator_skips_hash_comment() {
+        let src = "label = '# literal'\n@router.post(\n    # shown in the menu\n    '/Teams/{id}',\n)\ndef teams(): pass";
+        let rows = scan(src, "python");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].side, rows[0].line, rows[0].key.as_str()),
+            (Side::Provides, 2, "POST /teams/*")
+        );
+    }
+
+    #[test]
+    fn wrapped_rust_route_skips_nested_block_comment() {
+        let src = "fn routes() {\n    router.route(\n        /* outer /* nested */ note */\n        \"/Items\",\n        get(items),\n    );\n}";
+        let rows = scan(src, "rust");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].side, rows[0].line, rows[0].key.as_str()),
+            (Side::Provides, 2, "GET /items")
+        );
+    }
+
+    #[test]
+    fn comments_cannot_supply_a_wrapped_opener_or_extend_lookahead() {
+        for (lang, src) in [
+            (
+                "javascript",
+                "const labels = [\n // fetch(\n // one item\n '/ghost',\n];",
+            ),
+            (
+                "javascript",
+                "const note = `${[\n // fetch(\n /* item */\n '/ghost',\n]}`;",
+            ),
+            (
+                "python",
+                "labels = [\n # @router.get(\n # one item\n '/ghost',\n]",
+            ),
+            (
+                "rust",
+                "/* outer /* nested */\n .route(\n // item\n \"/ghost\", get(item),\n ) */",
+            ),
+            ("javascript", "fetch(\n // note\n\n\n '/too-far',\n);"),
+            (
+                "javascript",
+                "fetch(\n /* prefix */\n '/items/' + itemId,\n);",
+            ),
+        ] {
+            assert!(scan(src, lang).iter().all(Boundary::is_unresolved), "{src}");
+        }
+    }
 
     #[test]
     fn python_decorators_are_recognised() {
