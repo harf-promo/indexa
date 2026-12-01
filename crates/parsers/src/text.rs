@@ -287,9 +287,18 @@ fn split_frontmatter(raw: &str) -> (Option<String>, String) {
             closed = true;
             break;
         }
-        // The first content line sets the indentation of the root mapping.
         let content = line.trim_start();
         if content.is_empty() || content.starts_with('#') {
+            continue;
+        }
+        // A standalone anchor or tag can precede the root mapping.
+        if root_indent.is_none()
+            && content.starts_with(['&', '!'])
+            && content
+                .split_ascii_whitespace()
+                .take_while(|word| !word.starts_with('#'))
+                .all(|word| word.starts_with(['&', '!']))
+        {
             continue;
         }
         let indent = line.len() - content.len();
@@ -492,6 +501,40 @@ mod tests {
             assert_eq!(extracted.chunks[1].text, "The actual content.");
             assert_eq!(extracted.chunks[1].seq, 1);
         }
+    }
+
+    #[test]
+    fn markdown_lifts_frontmatter_after_root_anchor() {
+        assert_markdown_root_property("&metadata");
+    }
+
+    #[test]
+    fn markdown_lifts_frontmatter_after_root_tag() {
+        assert_markdown_root_property("!!map # Metadata mapping");
+        assert_markdown_root_property("!<tag:yaml.org,2002:map>");
+    }
+
+    fn assert_markdown_root_property(property: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("root-property.md");
+        std::fs::write(
+            &path,
+            format!(
+                "---\n{property}\n  title: \"Overview\"\n  layout:\n    author: Nested editor\n  author: 'Editor'\n---\n\n# Body\n\nThe actual content."
+            ),
+        )
+        .unwrap();
+
+        let extracted = MarkdownParser.parse(&path).unwrap();
+        let [metadata, body] = extracted.chunks.as_slice() else {
+            panic!("expected a metadata chunk and a body chunk for {property}");
+        };
+        assert_eq!(metadata.heading, "frontmatter");
+        assert_eq!(metadata.text, "title: Overview · author: Editor");
+        assert_eq!(metadata.seq, 0);
+        assert_eq!(body.heading, "Body");
+        assert_eq!(body.text, "The actual content.");
+        assert_eq!(body.seq, 1);
     }
 
     #[test]
