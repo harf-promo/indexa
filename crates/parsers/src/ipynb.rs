@@ -36,13 +36,14 @@ impl Parser for IpynbParser {
         let json: serde_json::Value = serde_json::from_str(&raw)
             .map_err(|e| anyhow!("ipynb: invalid notebook JSON in {}: {e}", path.display()))?;
 
-        // Kernel language for code cells (e.g. "python"); None if absent.
+        // Prefer the explicit kernelspec language, then use the notebook's language info.
         let language = json
-            .get("metadata")
-            .and_then(|m| m.get("kernelspec"))
-            .and_then(|k| k.get("language"))
-            .and_then(|l| l.as_str())
-            .map(str::to_owned);
+            .pointer("/metadata/kernelspec/language")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                json.pointer("/metadata/language_info/name")
+                    .and_then(serde_json::Value::as_str)
+            });
 
         let cells = json.get("cells").and_then(|c| c.as_array());
 
@@ -56,11 +57,7 @@ impl Parser for IpynbParser {
                     continue;
                 }
                 let heading = format!("Cell {} [{cell_type}]", i + 1);
-                let lang = if cell_type == "code" {
-                    language.as_deref()
-                } else {
-                    None
-                };
+                let lang = if cell_type == "code" { language } else { None };
                 chunk_words(
                     path,
                     &src,
@@ -123,7 +120,10 @@ mod tests {
             {"cell_type":"code","source":"import os\nprint(os.getcwd())"},
             {"cell_type":"code","source":["x = 1\n","y = 2\n"]}
           ],
-          "metadata": {"kernelspec": {"language": "python"}},
+          "metadata": {
+            "kernelspec": {"language": "python"},
+            "language_info": {"name": "julia"}
+          },
           "nbformat": 4
         }"##;
         std::fs::write(&p, nb).unwrap();
@@ -144,6 +144,41 @@ mod tests {
             .find(|c| c.text.contains("some intro prose"))
             .expect("markdown cell extracted");
         assert_eq!(md.language, None, "markdown cells carry no language tag");
+    }
+
+    #[test]
+    fn ipynb_uses_language_info_when_kernelspec_has_no_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("nb.ipynb");
+        let nb = r#"{
+          "cells": [
+            {"cell_type":"markdown","id":"intro","metadata":{},"source":"Example notebook"},
+            {
+              "cell_type":"code",
+              "id":"code",
+              "metadata":{},
+              "source":"print(42)",
+              "execution_count":1,
+              "outputs":[{"output_type":"stream","name":"stdout","text":"42\n"}]
+            },
+            {"cell_type":"raw","id":"note","metadata":{},"source":"Raw note"}
+          ],
+          "metadata": {
+            "kernelspec": {"name":"python3","display_name":"Python 3"},
+            "language_info": {"name":"python"}
+          },
+          "nbformat": 4,
+          "nbformat_minor": 5
+        }"#;
+        std::fs::write(&p, nb).unwrap();
+        let ex = IpynbParser.parse(&p).unwrap();
+        let [markdown, code, raw] = ex.chunks.as_slice() else {
+            panic!("expected one chunk for each of the three cell sources");
+        };
+        assert_eq!(markdown.language, None);
+        assert_eq!(code.text, "print(42)", "extract only the code cell source");
+        assert_eq!(code.language.as_deref(), Some("python"));
+        assert_eq!(raw.language, None);
     }
 
     #[test]
