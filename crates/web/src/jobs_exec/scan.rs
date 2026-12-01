@@ -317,6 +317,45 @@ mod tests {
         store.prune_orphans().unwrap();
     }
 
+    #[test]
+    fn web_scan_refuses_empty_or_replaced_root_and_keeps_indexed_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("kept.md");
+        std::fs::write(&file, "kept").unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        cli_scan(&mut store, &root);
+        std::fs::remove_file(file).unwrap();
+
+        for (replace_with_file, expected_error) in
+            [(false, "walked empty"), (true, "no longer a directory")]
+        {
+            if replace_with_file {
+                std::fs::remove_dir(&root).unwrap();
+                std::fs::write(&root, "replacement file").unwrap();
+            }
+            let handle = Arc::new(JobHandle::new("index", root.to_string_lossy()));
+            let result = scan_with_walk(
+                &mut store,
+                &root,
+                &WalkConfig::default(),
+                50,
+                &handle,
+                None,
+                walk,
+            );
+            assert!(result.is_none());
+            assert_eq!(handle.status(), crate::jobs::JobStatus::Failed);
+            assert!(matches!(
+                &handle.history.lock().unwrap()[..],
+                [JobEvent::Failed { stage: Some(stage), error, .. }]
+                    if stage == "scan" && error.contains(expected_error)
+            ));
+            assert_eq!(store.count_descendants(&root.to_string_lossy()).unwrap(), 1);
+        }
+    }
+
     fn interleaved_scan(newer_is_web: bool) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
