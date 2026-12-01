@@ -1273,6 +1273,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ask_flags_citations_after_an_embedding_model_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mcp = mcp_with_db(&dir);
+        let file = dir.path().join("widget.rs");
+        std::fs::write(&file, "fn widget_gadget() {}").unwrap();
+        let path = file.to_str().unwrap();
+        let mut store = mcp.store().unwrap();
+        store
+            .upsert_chunks(&[dummy_chunk_embedded(path, "a widget gadget function")])
+            .unwrap();
+        store
+            .db_connection()
+            .execute("UPDATE chunks SET indexed_at = 4102444800", [])
+            .unwrap();
+        drop(store);
+
+        for (model, expected_stale) in [("test", false), ("switched-model", true), ("", false)] {
+            Arc::make_mut(&mut mcp.config).embedding.model = model.into();
+            let mut params = ask_params(None, Some(false), None);
+            params.question = "widget gadget".into();
+            let text = tool_text(mcp.ask(Parameters(params)).await.unwrap());
+            assert!(text.contains(&format!("\nSources:\n- {path}")), "{text}");
+            assert_eq!(
+                text.contains(&format!("- {path} (stale)")),
+                expected_stale,
+                "{model}: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn ask_synthesize_false_wins_over_catalog_true_and_omits_the_session_footer() {
         // Sub-fixes 5+6: `synthesize:false` must win over `catalog:true` — the caller
         // explicitly asked for no synthesis, so it must get the richer retrieval-only slice,
@@ -2764,11 +2795,11 @@ mod tests {
         store
             .upsert_chunks(&[dummy_chunk_embedded(&file_s, "fn foo() {}")])
             .unwrap();
-        // Pin indexed_at to the epoch — long before the file's real mtime — so it reads stale.
+        // The file is unchanged, but "test" differs from the server's configured model.
         store
             .db_connection()
             .execute(
-                "UPDATE chunks SET indexed_at = 1 WHERE entry_path = ?1",
+                "UPDATE chunks SET indexed_at = 4102444800 WHERE entry_path = ?1",
                 rusqlite::params![file_s],
             )
             .unwrap();

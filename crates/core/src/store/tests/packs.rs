@@ -333,6 +333,32 @@ fn stale_pack_paths_flags_out_of_date_and_missing_members() {
         .add_pack_paths(&clean, std::slice::from_ref(&fresh_s))
         .unwrap();
     assert!(store.stale_pack_paths(&clean).unwrap().is_empty());
+    for model in [None, Some(""), Some("test")] {
+        assert!(store
+            .stale_pack_paths_for_model(&clean, model)
+            .unwrap()
+            .is_empty());
+    }
+    assert_eq!(
+        store
+            .stale_pack_paths_for_model(&clean, Some("other-model"))
+            .unwrap(),
+        vec![fresh_s.clone()],
+        "a model switch makes unchanged files stale"
+    );
+
+    // Vectors from before model identities were recorded retain their mtime-based freshness.
+    store
+        .db_connection()
+        .execute(
+            "UPDATE chunks SET embed_model = NULL WHERE entry_path = ?1",
+            rusqlite::params![fresh_s],
+        )
+        .unwrap();
+    assert!(store
+        .stale_pack_paths_for_model(&clean, Some("other-model"))
+        .unwrap()
+        .is_empty());
 
     // A member that no longer exists on disk can't be stat'd → counts as stale.
     std::fs::remove_file(&stale).unwrap();

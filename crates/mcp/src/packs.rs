@@ -204,6 +204,7 @@ impl IndexaMcp {
             include_graph,
             graph_format.as_deref().unwrap_or("text"),
             dry_run,
+            Some(&self.config.embedding.model),
         )?;
         // A dry run reports size only — nothing was actually exported, so it skips the
         // "exported" pack event and the usage/savings telemetry a real export records below.
@@ -429,6 +430,7 @@ pub(crate) fn export_pack_body(
     include_graph: bool,
     graph_format: &str,
     dry_run: bool,
+    embed_model: Option<&str>,
 ) -> Result<String, ErrorData> {
     use indexa_query::{
         build_export_filter, build_tree, dry_run_report, prune_tree, redact::redact_secrets,
@@ -508,7 +510,10 @@ pub(crate) fn export_pack_body(
         // Freshness (G2b): same best-effort stat check the CLI/web export surfaces use (a stat
         // error must not fail an export that worked before) — confined to the XML path so
         // md/json exports (no wrapping header to hang the attribute off) don't pay the sweep.
-        let stale_count = store.stale_pack_paths(&pack.id).unwrap_or_default().len();
+        let stale_count = store
+            .stale_pack_paths_for_model(&pack.id, embed_model)
+            .unwrap_or_default()
+            .len();
         buf.push_str("<context pack=\"");
         buf.push_str(&indexa_core::text::xml_escape_attr(name));
         buf.push_str("\" generated=\"");

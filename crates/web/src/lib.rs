@@ -1828,7 +1828,7 @@ mod tests {
                 store
                     .upsert_chunks(&[ChunkRecord {
                         embedding: Some(vec![0.1, 0.2, 0.3]),
-                        embed_model: Some("test".to_owned()),
+                        embed_model: Some(Config::default().embedding.model),
                         language: Some("rust".to_owned()),
                         ..chunk(&file_s, 0, "fn bar() {}")
                     }])
@@ -2328,14 +2328,12 @@ mod tests {
 
     #[tokio::test]
     async fn api_ask_flags_a_stale_source() {
-        // 1.2: a cited source whose on-disk mtime is newer than what's indexed comes back
-        // with `stale: true` in the JSON response.
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("widget.rs");
         std::fs::write(&file, "fn widget_gadget() {}").unwrap();
         let path = file.to_str().unwrap().to_owned();
 
-        let db = temp_db_path("stale-source");
+        let db = dir.path().join("idx.db");
         {
             let mut store = Store::open(&db).unwrap();
             store
@@ -2350,29 +2348,57 @@ mod tests {
                     content_hash: None,
                 }])
                 .unwrap();
+        }
+        let question = serde_json::json!({ "question": "widget gadget", "synthesize": false });
+        for (indexed_at, model, expected_stale) in [
+            (1, "test", true),
+            (4102444800_i64, "test", false),
+            (4102444800, "switched-model", true),
+            (4102444800, "", false),
+        ] {
+            let store = Store::open(&db).unwrap();
             store
                 .db_connection()
-                .execute(
-                    "UPDATE chunks SET indexed_at = 1 WHERE entry_path = ?1",
-                    rusqlite::params![path],
-                )
+                .execute("UPDATE chunks SET indexed_at = ?1", [indexed_at])
                 .unwrap();
+            let mut state = state_with_db(store, db.clone());
+            Arc::make_mut(&mut state.config).embedding.model = model.into();
+            let app = build_router(state, 7620);
+            let (status, json) = post_json(app.clone(), "/api/ask", question.clone()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(json["sources"][0]["path"], path);
+            assert_eq!(
+                json["sources"][0]["stale"], expected_stale,
+                "{model}: {json}"
+            );
+
+            let response = app
+                .oneshot(
+                    Request::post("/api/ask/stream")
+                        .header("origin", "http://localhost:7620")
+                        .header("content-type", "application/json")
+                        .body(Body::from(question.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let event = std::str::from_utf8(&body)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|data| serde_json::from_str::<serde_json::Value>(data).unwrap())
+                .find(|event| event["type"] == "sources")
+                .expect("sources event");
+            assert_eq!(event["sources"][0]["path"], path);
+            assert_eq!(
+                event["sources"][0]["stale"], expected_stale,
+                "{model}: {event}"
+            );
         }
-        let app = build_router(state_with_db(Store::open(&db).unwrap(), db.clone()), 7620);
-        let (status, json) = post_json(
-            app,
-            "/api/ask",
-            serde_json::json!({ "question": "widget gadget", "synthesize": false }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let sources = json["sources"].as_array().expect("sources array");
-        assert!(!sources.is_empty(), "expected at least one cited source");
-        assert!(
-            sources.iter().any(|s| s["stale"] == true),
-            "expected a source flagged stale: {json}"
-        );
-        let _ = std::fs::remove_file(&db);
     }
 
     #[tokio::test]

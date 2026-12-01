@@ -211,7 +211,7 @@ pub(crate) async fn cmd_pack_list() -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn cmd_pack_show(name: String) -> Result<()> {
+pub(crate) async fn cmd_pack_show(name: String, cfg: &Config) -> Result<()> {
     let Some(db_path) = require_index_db()? else {
         return Ok(());
     };
@@ -234,13 +234,12 @@ pub(crate) async fn cmd_pack_show(name: String) -> Result<()> {
     for p in &paths {
         println!("  {p}");
     }
-    // Freshness: indexed member files whose stored chunks are out of date with the disk
-    // (edited without a rescan, or deleted). Best-effort — a stat failure must not fail the show.
-    let stale = store.stale_pack_paths(&pack.id).unwrap_or_default();
+    let stale = store
+        .stale_pack_paths_for_model(&pack.id, Some(&cfg.embedding.model))
+        .unwrap_or_default();
     if !stale.is_empty() {
         println!(
-            "\n{} indexed file{} stale — chunk content only, changed or removed since last \
-             index — refresh with: indexa pack refresh \"{name}\"",
+            "\n{} indexed file{} stale — refresh chunks with: indexa pack refresh \"{name}\"",
             stale.len(),
             if stale.len() == 1 { " is" } else { "s are" },
         );
@@ -248,9 +247,8 @@ pub(crate) async fn cmd_pack_show(name: String) -> Result<()> {
     Ok(())
 }
 
-/// Reindex a pack's stale members (files changed on disk since last indexed). Unlike the
-/// fail-open freshness check `pack show`/`pack export` use, a `stale_pack_paths` error here
-/// propagates — refresh's whole job is to report accurately, so silently showing 0 would mislead.
+/// Reindex a pack's stale members. Freshness lookup errors propagate here so a failed lookup
+/// cannot be mistaken for a pack with no stale files.
 pub(crate) async fn cmd_pack_refresh(name: String, cfg: &Config) -> Result<()> {
     let Some(db_path) = require_index_db()? else {
         return Ok(());
@@ -282,7 +280,7 @@ pub(crate) async fn cmd_pack_refresh_at(
     let pack = store
         .pack_by_name(&name)?
         .ok_or_else(|| anyhow::anyhow!("no pack named \"{name}\""))?;
-    let stale = store.stale_pack_paths(&pack.id)?;
+    let stale = store.stale_pack_paths_for_model(&pack.id, Some(&cfg.embedding.model))?;
     if stale.is_empty() {
         println!("Pack \"{name}\" has no stale files.");
         return Ok(());
@@ -363,6 +361,7 @@ pub(crate) async fn cmd_pack_export(
     changed_since: Option<String>,
     category: Option<String>,
     dry_run: bool,
+    cfg: &Config,
 ) -> Result<()> {
     // Like `indexa export`, a pack export must produce a valid artifact or fail loudly — never
     // a silent stdout notice that gets written into a piped file with a zero exit.
@@ -389,6 +388,7 @@ pub(crate) async fn cmd_pack_export(
         changed_since,
         category,
         dry_run,
+        Some(&cfg.embedding.model),
     )
     .await
 }
@@ -415,6 +415,7 @@ pub(crate) async fn cmd_pack_export_at(
     changed_since: Option<String>,
     category: Option<String>,
     dry_run: bool,
+    embed_model: Option<&str>,
 ) -> Result<()> {
     let mut store = Store::open(db_path)?;
     let pack = store
@@ -504,7 +505,10 @@ pub(crate) async fn cmd_pack_export_at(
         // Freshness (G2b): same best-effort stat check `pack show` surfaces (a stat error must
         // not fail an export that worked before) — confined to the XML path so md/json exports
         // (which have no wrapping header to hang the attribute off) don't pay the stat sweep.
-        let stale_count = store.stale_pack_paths(&pack.id).unwrap_or_default().len();
+        let stale_count = store
+            .stale_pack_paths_for_model(&pack.id, embed_model)
+            .unwrap_or_default()
+            .len();
         out_buf.push_str("<context pack=\"");
         out_buf.push_str(&indexa_core::text::xml_escape_attr(&name));
         out_buf.push_str("\" generated=\"");
@@ -1122,7 +1126,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn export_header_reports_stale_files_count() {
+    async fn export_header_counts_members_embedded_by_another_model() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a.rs");
         std::fs::write(&file, b"fn foo() {}").unwrap();
@@ -1133,12 +1137,11 @@ mod tests {
         store
             .upsert_chunks(&[dummy_chunk_embedded(&file_s, "fn foo() {}")])
             .unwrap();
-        // Pin indexed_at to the epoch — long before the file's real mtime — so it reads stale
-        // (mirrors `stale_pack_paths_flags_out_of_date_and_missing_members` in indexa-core).
+        // The member is current by mtime, so only the model mismatch makes it stale.
         store
             .db_connection()
             .execute(
-                "UPDATE chunks SET indexed_at = 1 WHERE entry_path = ?1",
+                "UPDATE chunks SET indexed_at = 4102444800 WHERE entry_path = ?1",
                 rusqlite::params![file_s],
             )
             .unwrap();
@@ -1168,6 +1171,7 @@ mod tests {
             None,
             None,
             false, // dry_run
+            Some("switched-model"),
         )
         .await
         .unwrap();
@@ -1208,7 +1212,8 @@ mod tests {
             .unwrap();
         drop(store);
 
-        let cfg = Config::default();
+        let mut cfg = Config::default();
+        cfg.embedding.model = "test".into();
         // No stale files ⇒ returns Ok before ever touching `cmd_deep`/Ollama — this call would
         // hang/fail on the preflight if the "no stale" early return didn't fire first.
         cmd_pack_refresh_at(&db_path, "clean".to_string(), &cfg)
@@ -1333,6 +1338,7 @@ mod tests {
             None,
             None,
             false, // dry_run
+            None,
         )
         .await
         .unwrap();
@@ -1395,6 +1401,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -1451,6 +1458,7 @@ mod tests {
             None,
             None,
             true, // dry_run
+            None,
         )
         .await
         .unwrap();
@@ -1499,6 +1507,7 @@ mod tests {
             None,
             None,
             true, // dry_run
+            None,
         )
         .await
         .unwrap_err();
