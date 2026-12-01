@@ -376,7 +376,12 @@ fn skip_yaml_quote(bytes: &mut std::iter::Peekable<std::str::Bytes<'_>>, quote: 
 
 fn split_frontmatter_field(line: &str) -> Option<(&str, &str)> {
     if !line.starts_with(['\'', '"']) {
-        return line.split_once(':');
+        // A plain block key can contain colons. The separator is followed by
+        // a space, a tab, or the end of the line.
+        let (separator, _) = line.match_indices(':').find(|(index, _)| {
+            matches!(line.as_bytes().get(index + 1), None | Some(b' ' | b'\t'))
+        })?;
+        return Some((&line[..separator], &line[separator + 1..]));
     }
     // A quoted key can contain colons. Keep its original spelling so it
     // remains outside the set of fields the extractor lifts.
@@ -705,6 +710,18 @@ The actual content."#,
         assert_eq!(
             split_frontmatter(raw),
             (Some("title: Overview".into()), "Body".into())
+        );
+    }
+
+    #[test]
+    fn frontmatter_preserves_metadata_after_colon_in_plain_key() {
+        let raw = "---\ntitle: Overview\nlayout:[preview: disabled\nauthor: Editor\n---\nBody";
+        assert_eq!(
+            split_frontmatter(raw),
+            (
+                Some("title: Overview · author: Editor".into()),
+                "Body".into()
+            )
         );
     }
 
