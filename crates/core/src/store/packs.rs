@@ -196,16 +196,21 @@ impl Store {
         self.record_pack_event(pack_id, "refreshed", Some(detail))
     }
 
-    /// A pack's indexed member files whose stored chunks are out of date with the file on disk —
+    /// Check pack freshness without comparing embedding model identities.
+    pub fn stale_pack_paths(&self, pack_id: &str) -> Result<Vec<String>> {
+        self.stale_pack_paths_for_model(pack_id, None)
+    }
+
+    /// A pack's indexed member files whose stored chunks are out of date —
     /// the "stale" set behind `pack show`, the export headers' `stale_files` count, and `pack
     /// refresh`. Each member path (a file or a directory prefix) is expanded via
     /// [`super::entries::subtree_match`] to the *indexed* files at or under it (those carrying
     /// chunks); each is then stat'd on the LIVE disk and kept when it is no longer current per
     /// [`Store::chunks_current_for_mtime`] (missing/partial embeddings, or indexed before the
-    /// file's current mtime). A member that can't be stat'd (deleted/unreadable) counts as stale
-    /// too — it no longer matches what was indexed, and `pack refresh` leaves it flagged rather
-    /// than silently dropping it (see that function's doc comment). Returned sorted (BTreeSet),
-    /// deduped across overlapping members.
+    /// file's current mtime). A nonblank `embed_model` also checks the stored model identity
+    /// with [`Store::chunks_current_for_mtime_and_model`]. Members that can't be stat'd also
+    /// count as stale and stay flagged after `pack refresh`. Returned sorted (BTreeSet), deduped
+    /// across overlapping members.
     ///
     /// This deliberately touches the disk, unusually for the store: `entries.modified_s`
     /// reflects only the last *scan*, so a file edited without a rescan would look fresh.
@@ -216,8 +221,13 @@ impl Store {
     /// freshness isn't part of this check — only the underlying chunk content is. `pack refresh`
     /// only reindexes chunks (`cmd_deep`); picking up a summary/description change needs a
     /// separate `indexa summarize <path>`, same as it always has.
-    pub fn stale_pack_paths(&self, pack_id: &str) -> Result<Vec<String>> {
+    pub fn stale_pack_paths_for_model(
+        &self,
+        pack_id: &str,
+        embed_model: Option<&str>,
+    ) -> Result<Vec<String>> {
         use std::collections::BTreeSet;
+        let embed_model = embed_model.filter(|model| !model.trim().is_empty());
         let members = self.pack_paths(pack_id)?;
 
         // Expand every member to the indexed files (those carrying chunks) at or under it.
@@ -243,9 +253,12 @@ impl Store {
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64);
-            let current = match live_mtime {
-                Some(m) => self.chunks_current_for_mtime(&path, m).unwrap_or(false),
-                None => false, // gone/unreadable → no longer matches what was indexed
+            let current = match (live_mtime, embed_model) {
+                (Some(m), Some(model)) => self
+                    .chunks_current_for_mtime_and_model(&path, m, model)
+                    .unwrap_or(false),
+                (Some(m), None) => self.chunks_current_for_mtime(&path, m).unwrap_or(false),
+                (None, _) => false, // gone/unreadable → no longer matches what was indexed
             };
             if !current {
                 stale.push(path);

@@ -222,10 +222,13 @@ pub(crate) async fn api_ask(
                     append_turn_best_effort(&state.db_path, id, &body.question, &answer);
                 }
             }
-            // Staleness attestation (1.2): flag sources whose on-disk mtime is newer than
-            // what's indexed. Fail-open — a store error just means no annotations.
+            // Staleness is advisory. Store errors leave the sources unannotated.
             let stale = if state.config.retrieval.staleness_flags {
-                stale_source_paths(&state.db_path, &answer.sources)
+                stale_source_paths(
+                    &state.db_path,
+                    &answer.sources,
+                    &state.config.embedding.model,
+                )
             } else {
                 Default::default()
             };
@@ -367,6 +370,7 @@ pub(crate) async fn api_ask_stream(
     );
     // Staleness attestation (1.2), captured before `state` goes out of scope.
     let staleness_flags = state.config.retrieval.staleness_flags;
+    let embed_model = state.config.embedding.model.clone();
     // Conversational Ask: recent turns folded into the prompt (empty for a stateless ask).
     let history = load_history(&db_path, session_id.as_deref(), qa_cfg.scope.as_deref());
 
@@ -382,7 +386,7 @@ pub(crate) async fn api_ask_stream(
             let payload = match chunk {
                 AnswerChunk::Sources(srcs) => {
                     let stale = if staleness_flags {
-                        stale_source_paths(&stale_db_path, &srcs)
+                        stale_source_paths(&stale_db_path, &srcs, &embed_model)
                     } else {
                         Default::default()
                     };
@@ -532,18 +536,18 @@ fn into_ask_source(
     }
 }
 
-/// The set of `sources` paths whose on-disk mtime is newer than what's indexed. Opens its own
-/// short-lived connection (matching `record_ask_usage`'s pattern) — fail-open, an unopenable
-/// store just yields no annotations.
+/// The set of `sources` paths with stale chunks. Opens a short-lived connection and returns
+/// an empty set if the store cannot be opened.
 fn stale_source_paths(
     db_path: &std::path::Path,
     sources: &[indexa_query::SourceCitation],
+    embed_model: &str,
 ) -> std::collections::HashSet<String> {
     let Ok(store) = Store::open(db_path) else {
         return Default::default();
     };
     let paths = sources.iter().map(|s| s.path.as_str());
-    indexa_query::staleness::stale_paths(&store, paths).0
+    indexa_query::staleness::stale_paths_for_model(&store, paths, Some(embed_model)).0
 }
 
 /// `POST /api/ask/explain` — the retrieval trace for a question ("why these sources"): per-stage

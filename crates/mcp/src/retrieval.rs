@@ -505,7 +505,7 @@ impl IndexaMcp {
 
     /// Answer a natural-language question against the index (grounded RAG).
     #[tool(
-        description = "Answer a natural-language question using the indexed context (hybrid retrieval + LOCAL LLM synthesis — e.g. ollama/gemma3:12b, NOT your model). Returns an answer with source paths; a cited file whose on-disk mtime is newer than what's indexed is marked '(stale: modified since indexed)'. **If you are a capable model, prefer `synthesize: false`**: Indexa then runs the same retrieval pipeline but returns the packed context SLICE for YOU to answer with your own (stronger) model — better answers, and no local-model cost. Set `agentic: true` for compositional questions (a few extra model calls; ignored when `synthesize: false`). Optional `top_k` widens/narrows retrieval breadth.",
+        description = "Answer a natural-language question using the indexed context (hybrid retrieval + LOCAL LLM synthesis — e.g. ollama/gemma3:12b, NOT your model). Returns source paths with '(stale)' on citations whose chunks need refreshing. **If you are a capable model, prefer `synthesize: false`**: Indexa then runs the same retrieval pipeline but returns the packed context SLICE for YOU to answer with your own (stronger) model — better answers, and no local-model cost. Set `agentic: true` for compositional questions (a few extra model calls; ignored when `synthesize: false`). Optional `top_k` widens/narrows retrieval breadth.",
         annotations(read_only_hint = true)
     )]
     pub(crate) async fn ask(
@@ -676,13 +676,15 @@ impl IndexaMcp {
         };
         if !answer.sources.is_empty() {
             out.push_str("\n\nSources:\n");
-            // Staleness attestation (1.2): flag citations whose on-disk mtime is newer than
-            // what's indexed, so the answer admits when it may be serving stale text. Fail-open
-            // (store errors just mean no annotations) — never blocks or alters the answer.
+            // Staleness is advisory. Store errors leave the answer and citations intact.
             let staleness = if self.config.retrieval.staleness_flags {
                 self.store().ok().map(|store| {
                     let paths = answer.sources.iter().map(|s| s.path.as_str());
-                    indexa_query::staleness::stale_paths(&store, paths)
+                    indexa_query::staleness::stale_paths_for_model(
+                        &store,
+                        paths,
+                        Some(&self.config.embedding.model),
+                    )
                 })
             } else {
                 None
@@ -692,7 +694,7 @@ impl IndexaMcp {
                     .as_ref()
                     .is_some_and(|(stale, ..)| stale.contains(&s.path));
                 if flag {
-                    out.push_str(&format!("- {} (stale: modified since indexed)\n", s.path));
+                    out.push_str(&format!("- {} (stale)\n", s.path));
                 } else {
                     out.push_str(&format!("- {}\n", s.path));
                 }
@@ -700,7 +702,7 @@ impl IndexaMcp {
             if let Some((_, stale_count, total)) = &staleness {
                 if *stale_count > 0 {
                     out.push_str(&format!(
-                        "({stale_count} of {total} cited file(s) changed on disk since indexing \
+                        "({stale_count} of {total} cited file(s) have stale chunks \
                          — re-run `indexa deep` to refresh)\n"
                     ));
                 }

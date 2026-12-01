@@ -1,7 +1,6 @@
-//! Per-citation staleness attestation (1.2): does a cited file's index reflect its current
-//! on-disk content? Borrowed from codebase-memory-mcp's generation/coverage stamps — extends
-//! Indexa's existing freshness story (hash-gated incremental re-summarize) to per-answer
-//! granularity, so retrieval finally admits when it may be serving stale text.
+//! Per-citation staleness attestation (1.2): are a cited file's chunks current for its
+//! on-disk content and the configured embedding model? The per-answer flags indicate when
+//! a cited file's chunks need refreshing.
 //!
 //! Annotation-only: never changes retrieval scores or which chunks are cited, so it needs no
 //! `indexa eval` gate. Fail-open — any I/O error (file moved/deleted/permission) reports "not
@@ -11,11 +10,12 @@ use indexa_core::store::Store;
 use std::collections::HashSet;
 use std::time::UNIX_EPOCH;
 
-/// True if `path`'s on-disk mtime is newer than what's indexed — its chunks were last
-/// (re-)indexed before the file's current mtime, or some chunk is missing an embedding.
-/// Reuses [`Store::chunks_current_for_mtime`] (the same check `deep`'s skip-if-current logic
-/// uses), just with a freshly-read mtime instead of a walk-time one.
+/// Check citation freshness without comparing embedding model identities.
 pub fn is_stale(store: &Store, path: &str) -> bool {
+    is_stale_for_model(store, path, None)
+}
+
+fn is_stale_for_model(store: &Store, path: &str, embed_model: Option<&str>) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -26,9 +26,11 @@ pub fn is_stale(store: &Store, path: &str) -> bool {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    !store
-        .chunks_current_for_mtime(path, mtime_secs)
-        .unwrap_or(true)
+    let current = match embed_model {
+        Some(model) => store.chunks_current_for_mtime_and_model(path, mtime_secs, model),
+        None => store.chunks_current_for_mtime(path, mtime_secs),
+    };
+    !current.unwrap_or(true)
 }
 
 /// Staleness for a batch of cited paths (deduplicated): the set of stale paths (for a fast
@@ -37,13 +39,24 @@ pub fn stale_paths<'a>(
     store: &Store,
     paths: impl IntoIterator<Item = &'a str>,
 ) -> (HashSet<String>, usize, usize) {
+    stale_paths_for_model(store, paths, None)
+}
+
+/// Like [`stale_paths`], and a nonblank `embed_model` also checks the recorded model
+/// identity using [`Store::chunks_current_for_mtime_and_model`].
+pub fn stale_paths_for_model<'a>(
+    store: &Store,
+    paths: impl IntoIterator<Item = &'a str>,
+    embed_model: Option<&str>,
+) -> (HashSet<String>, usize, usize) {
+    let embed_model = embed_model.filter(|model| !model.trim().is_empty());
     let mut seen: HashSet<String> = HashSet::new();
     let mut stale: HashSet<String> = HashSet::new();
     for p in paths {
         if !seen.insert(p.to_owned()) {
             continue;
         }
-        if is_stale(store, p) {
+        if is_stale_for_model(store, p, embed_model) {
             stale.insert(p.to_owned());
         }
     }
@@ -151,5 +164,18 @@ mod tests {
         assert_eq!(stale_count, 1);
         assert!(stale.contains(old_s));
         assert!(!stale.contains(fresh_s));
+
+        let paths = [fresh_s, old_s, old_s];
+        for model in [None, Some(""), Some("test")] {
+            assert_eq!(
+                stale_paths_for_model(&store, paths, model),
+                (stale.clone(), stale_count, total)
+            );
+        }
+        assert_eq!(
+            stale_paths_for_model(&store, paths, Some("other-model")),
+            (HashSet::from([fresh_s.to_owned(), old_s.to_owned()]), 2, 2),
+            "a model switch also flags the unchanged cited file"
+        );
     }
 }

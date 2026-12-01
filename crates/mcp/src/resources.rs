@@ -85,7 +85,7 @@ impl IndexaMcp {
             // Already redacted inside export_pack_body. dry_run: false — a resource read always
             // wants the real body.
             export_pack_body(
-                &store, &name, "md", None, false, None, None, false, "text", false,
+                &store, &name, "md", None, false, None, None, false, "text", false, None,
             )?
         } else if let Some(path) = rest.strip_prefix("summary/") {
             let path = percent_decode(path);

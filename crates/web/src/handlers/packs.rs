@@ -317,8 +317,9 @@ pub(crate) async fn api_packs_export(
     Query(q): Query<ExportQuery>,
 ) -> Response {
     let db_path = state.db_path.clone();
+    let config = state.config.clone();
     tokio::task::spawn_blocking(move || match indexa_core::store::Store::open(&db_path) {
-        Ok(mut store) => export_pack_response(&mut store, &name, &q),
+        Ok(mut store) => export_pack_response(&mut store, &name, &q, &config.embedding.model),
         Err(e) => err_json(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
     })
     .await
@@ -337,6 +338,7 @@ fn export_pack_response(
     store: &mut indexa_core::store::Store,
     name: &str,
     q: &ExportQuery,
+    embed_model: &str,
 ) -> Response {
     use indexa_query::{
         build_export_filter, build_tree, dry_run_report, prune_tree,
@@ -403,7 +405,10 @@ fn export_pack_response(
         // md/json exports (no wrapping header to hang the attribute off) don't pay the sweep.
         // This whole function runs inside `spawn_blocking` on its own connection, so the sweep
         // no longer blocks other requests.
-        let stale_count = store.stale_pack_paths(&pack.id).unwrap_or_default().len();
+        let stale_count = store
+            .stale_pack_paths_for_model(&pack.id, Some(embed_model))
+            .unwrap_or_default()
+            .len();
         buf.push_str("<context pack=\"");
         buf.push_str(&indexa_core::text::xml_escape_attr(name));
         buf.push_str("\" generated=\"");
@@ -524,8 +529,8 @@ fn export_pack_response(
     ([(axum::http::header::CONTENT_TYPE, content_type)], buf).into_response()
 }
 
-/// `POST /api/packs/:name/refresh` — reindex a pack's stale members (files changed on disk
-/// since last indexed) as a background job. No-op (no job started) when nothing is stale.
+/// `POST /api/packs/:name/refresh` — reindex a pack's stale members as a background job.
+/// No-op (no job started) when nothing is stale.
 ///
 /// Design decision (flag-for-review, not auto-remove): mirrors the CLI's `cmd_pack_refresh_at`
 /// — a stale member whose file has vanished from disk entirely is left in `pack_paths` rather
@@ -544,13 +549,16 @@ pub(crate) async fn api_packs_refresh(
     }
 
     let db_path = s.db_path.clone();
+    let config = s.config.clone();
     let name_for_lookup = name.clone();
     let stale_snapshot = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let store = indexa_core::store::Store::open(&db_path)?;
         let Some(pack) = store.pack_by_name(&name_for_lookup)? else {
             return Ok(None);
         };
-        let stale = store.stale_pack_paths(&pack.id).unwrap_or_default();
+        let stale = store
+            .stale_pack_paths_for_model(&pack.id, Some(&config.embedding.model))
+            .unwrap_or_default();
         let missing_count = stale
             .iter()
             .filter(|path| !std::path::Path::new(path).exists())
@@ -928,23 +936,29 @@ mod tests {
         // refreshes racing for the last free slot both passed the check and both registered,
         // overshooting the cap.
         let dir = tempfile::tempdir().unwrap();
-        // An indexed member that has vanished from disk counts as stale (and its walk is empty).
-        let gone = dir.path().join("gone.rs").to_string_lossy().into_owned();
+        // A model switch should admit refresh jobs even when the file is unchanged.
+        let file = dir.path().join("member.rs");
+        std::fs::write(&file, "fn member() {}").unwrap();
+        let path = file.to_string_lossy().into_owned();
         let mut store = Store::open(&dir.path().join("index.db")).unwrap();
         store
             .upsert_chunks(&[ChunkRecord {
-                entry_path: gone.clone(),
+                entry_path: path.clone(),
                 seq: 0,
                 heading: String::new(),
-                text: "fn gone() {}".to_owned(),
+                text: "fn member() {}".to_owned(),
                 language: None,
                 embedding: Some(vec![0.0; 8]),
                 embed_model: Some("test".to_owned()),
                 content_hash: None,
             }])
             .unwrap();
+        store
+            .db_connection()
+            .execute("UPDATE chunks SET indexed_at = 4102444800", [])
+            .unwrap();
         let pack_id = store.create_pack("race", None).unwrap();
-        store.add_pack_paths(&pack_id, &[gone]).unwrap();
+        store.add_pack_paths(&pack_id, &[path]).unwrap();
         let s = state(store, dir.path());
         let held = leave_one_free_slot(&s.jobs).await;
 
