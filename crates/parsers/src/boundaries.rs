@@ -381,6 +381,66 @@ fn first_argument_expression(text: &str, start: usize) -> Option<&str> {
 /// widest wrap the formatters produce for a single route declaration.
 const WRAPPED_CALL_LOOKAHEAD_LINES: usize = 3;
 
+/// Byte ranges of `text` that are comments, so a call opener that is only commented-out text is
+/// not joined to live code on the lines below it.
+///
+/// One forward scan with just enough lexing to avoid the two ways a comment marker lies: it can
+/// sit inside a string (`"http://x"`, `"#1"`), and a block comment can span lines. `#` starts a
+/// line comment only for Python (it opens Rust attributes and JS private fields elsewhere), and
+/// `//` / `/* */` only for everything else (`//` is floor division in Python). A `'` or `"`
+/// string ends at its line break, so one stray quote (a Rust lifetime, a regex literal) cannot
+/// swallow the rest of the file; a backtick string may span lines.
+fn comment_ranges(text: &str, language: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let hash_comments = language == "python";
+    let line_end = |from: usize| text[from..].find('\n').map_or(text.len(), |o| from + o);
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' if hash_comments => {
+                let end = line_end(i);
+                ranges.push(i..end);
+                i = end;
+            }
+            b'/' if !hash_comments && bytes.get(i + 1) == Some(&b'/') => {
+                let end = line_end(i);
+                ranges.push(i..end);
+                i = end;
+            }
+            b'/' if !hash_comments && bytes.get(i + 1) == Some(&b'*') => {
+                let end = text[i + 2..]
+                    .find("*/")
+                    .map_or(text.len(), |o| i + 2 + o + 2);
+                ranges.push(i..end);
+                i = end;
+            }
+            quote @ (b'"' | b'\'' | b'`') => {
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => i += 2,
+                        b'\n' if quote != b'`' => break,
+                        c if c == quote => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    ranges
+}
+
+/// Is `offset` inside one of the sorted, non-overlapping comment `ranges`?
+fn in_comment(ranges: &[std::ops::Range<usize>], offset: usize) -> bool {
+    let after = ranges.partition_point(|r| r.end <= offset);
+    ranges.get(after).is_some_and(|r| r.start <= offset)
+}
+
 /// Extract every boundary fragment in one file's text.
 pub fn scan_boundaries(path: &Path, text: &str, language: &str) -> Vec<Boundary> {
     let p = patterns();
@@ -392,6 +452,7 @@ pub fn scan_boundaries(path: &Path, text: &str, language: &str) -> Vec<Boundary>
     // `#[wasm_bindgen]\npub extern "C" fn foo() {}` is one export, not two.
     let mut wasm_attr_consumed_lines: std::collections::HashSet<usize> =
         std::collections::HashSet::new();
+    let mut comments: Option<Vec<std::ops::Range<usize>>> = None;
 
     for (n, line) in lines.iter().enumerate() {
         let line_no = n + 1;
@@ -406,6 +467,12 @@ pub fn scan_boundaries(path: &Path, text: &str, language: &str) -> Vec<Boundary>
             let last = lines[(n + WRAPPED_CALL_LOOKAHEAD_LINES).min(lines.len() - 1)];
             &text[line_offset..last.as_ptr() as usize - text.as_ptr() as usize + last.len()]
         });
+        // Comment ranges are only needed for a wrapped candidate, and computed once per file.
+        let comment_spans: &[std::ops::Range<usize>] = if wrapped.is_some() {
+            comments.get_or_insert_with(|| comment_ranges(text, language))
+        } else {
+            &[]
+        };
 
         for (re, method_group, path_group, side) in &p.http {
             // Matches inside `line` itself, plus — for a wrapped call — matches that start on
@@ -420,6 +487,11 @@ pub fn scan_boundaries(path: &Path, text: &str, language: &str) -> Vec<Boundary>
                         && caps
                             .get(*path_group)
                             .is_some_and(|m| m.start() >= line.len())
+                        // An opener (or literal) that is only comment text is not a call.
+                        && !caps
+                            .iter()
+                            .flatten()
+                            .any(|m| in_comment(comment_spans, line_offset + m.start()))
                 });
             for caps in re.captures_iter(line).chain(continued) {
                 let Some(raw_match) = caps.get(*path_group) else {
@@ -1118,6 +1190,87 @@ mod tests {
 
         // An opening paren at the very end of the text has nothing to look ahead to.
         assert!(scan("fetch(", "javascript").is_empty());
+    }
+
+    #[test]
+    fn a_commented_out_call_opener_never_borrows_a_live_literal_below_it() {
+        // The look-ahead joins a line ending in `(` to the lines after it, so an opener that is
+        // only text inside a comment used to pair with unrelated live syntax below it and mint a
+        // resolved boundary the parent never produced (the array's comma even satisfied the
+        // argument-end check for the client form).
+        let cases: [(&str, &str); 7] = [
+            (
+                "const labels = [\n  // app.get(\n  '/api/labels',\n];",
+                "javascript",
+            ),
+            (
+                "const labels = [\n  // fetch(\n  '/api/labels',\n];",
+                "javascript",
+            ),
+            ("/* app.get(\n  '/api/labels',\n  handler) */", "javascript"),
+            ("/*\nfetch(\n  \"/api/x\"\n)\n*/", "javascript"),
+            (
+                "// .route(\n    \"/api/stats\",\n    get(api_stats),\n)",
+                "rust",
+            ),
+            ("# @router.get(\n    \"/api/items\",\n)", "python"),
+            ("/* é */ // axios.post(\n  `/api/${id}`,\n)", "javascript"),
+        ];
+        for (src, lang) in cases {
+            let bs = scan(src, lang);
+            assert!(bs.is_empty(), "{src:?} produced {bs:?}");
+        }
+    }
+
+    #[test]
+    fn comment_and_string_lookalikes_do_not_hide_a_real_wrapped_call() {
+        // Comment markers elsewhere (before the call, inside a string on the same line, or in a
+        // closed block comment) must not suppress a call that is live code.
+        let cases: [(&str, &str, usize, &str); 6] = [
+            (
+                "// note\nfetch(\n  \"/api/real\"\n)",
+                "javascript",
+                2,
+                "/api/real",
+            ),
+            (
+                "/* done */ fetch(\n  \"/api/real\"\n)",
+                "javascript",
+                1,
+                "/api/real",
+            ),
+            (
+                "/* a\n b */\nfetch(\n  \"/api/real\"\n)",
+                "javascript",
+                3,
+                "/api/real",
+            ),
+            (
+                "const base = \"http://x\"; fetch(\n  \"/api/real\"\n)",
+                "javascript",
+                1,
+                "/api/real",
+            ),
+            (
+                "label = \"#1\"; requests.get(\n    \"/api/py\"\n)",
+                "python",
+                1,
+                "/api/py",
+            ),
+            (
+                "x = '// é'; fetch(\n  \"/api/real\"\n)",
+                "javascript",
+                1,
+                "/api/real",
+            ),
+        ];
+        for (src, lang, line, raw) in cases {
+            let bs = scan(src, lang);
+            assert_eq!(bs.len(), 1, "{src:?}: {bs:?}");
+            assert!(!bs[0].is_unresolved(), "{src:?}: {bs:?}");
+            assert_eq!(bs[0].raw, raw, "{src:?}: {bs:?}");
+            assert_eq!(bs[0].line, line, "{src:?}: {bs:?}");
+        }
     }
 
     #[test]
