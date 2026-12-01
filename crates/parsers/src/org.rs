@@ -101,15 +101,15 @@ fn collect_sections(raw: &str) -> Vec<(String, String, Option<String>)> {
             continue;
         }
 
-        let lower = line.trim().to_lowercase();
-        if lower.starts_with("#+begin_src") {
+        let trimmed = line.trim();
+        let mut directive_parts = trimmed.split_whitespace();
+        if directive_parts
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("#+begin_src"))
+        {
             // Flush current prose section first
             flush_section(&heading_stack, &mut current_text, &mut sections);
-            let lang = line.trim()[11..]
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let lang = directive_parts.next().unwrap_or("").to_owned();
             src_lang = Some(lang);
             continue;
         }
@@ -125,7 +125,6 @@ fn collect_sections(raw: &str) -> Vec<(String, String, Option<String>)> {
         }
 
         // ── Skip directives / property drawers ───────────────────────────────
-        let trimmed = line.trim();
         if trimmed.starts_with("#+")
             || trimmed == ":PROPERTIES:"
             || trimmed == ":END:"
@@ -284,11 +283,50 @@ mod tests {
 
     #[test]
     fn org_parser_code_block_becomes_chunk_with_language() {
-        let src = "* Code section\n#+BEGIN_SRC rust\nfn main() {}\n#+END_SRC\n";
+        let src = "* Code section\n  #+bEgIn_SrC\tRust :results output\nfn main() {}\n  #+eNd_SrC\nAfter code.\n";
         let ex = parse_str(src);
-        let code_chunk = ex.chunks.iter().find(|c| c.language.is_some()).unwrap();
-        assert_eq!(code_chunk.language.as_deref(), Some("rust"));
-        assert!(code_chunk.text.contains("fn main"));
+        assert_eq!(ex.chunks.len(), 2);
+        assert_eq!(ex.chunks[0].heading, "Code section");
+        assert_eq!(ex.chunks[0].language.as_deref(), Some("Rust"));
+        assert_eq!(ex.chunks[0].text, "fn main() {}");
+        assert_eq!(ex.chunks[1].language, None);
+        assert_eq!(ex.chunks[1].text, "After code.");
+    }
+
+    #[test]
+    fn org_parser_src_prefixed_directives_preserve_prose_and_headings() {
+        for directive in [
+            "#+BEGIN_SRCNOTE\nA /note/ for readers.\n#+END_SRCNOTE",
+            "#+BEGIN_SRC_HINT: metadata\nA /note/ for readers.",
+        ] {
+            let src = format!("* Notes\n{directive}\n** Next\nNormal prose.\n");
+            let ex = parse_str(&src);
+            let chunks: Vec<_> = ex
+                .chunks
+                .iter()
+                .map(|c| (c.heading.as_str(), c.text.as_str(), c.language.as_deref()))
+                .collect();
+            assert_eq!(
+                chunks,
+                [
+                    ("Notes", "A note for readers.", None),
+                    ("Notes > Next", "Normal prose.", None),
+                ],
+                "{directive}"
+            );
+        }
+    }
+
+    #[test]
+    fn org_parser_keeps_unclosed_source_blocks() {
+        for (opener, language) in [("#+BEGIN_SRC rust", "rust"), ("#+BEGIN_SRC", "")] {
+            let src = format!("* Code section\n{opener}\nfn main() {{}}\n");
+            let ex = parse_str(&src);
+            assert_eq!(ex.chunks.len(), 1);
+            assert_eq!(ex.chunks[0].heading, "Code section");
+            assert_eq!(ex.chunks[0].language.as_deref(), Some(language));
+            assert_eq!(ex.chunks[0].text, "fn main() {}");
+        }
     }
 
     #[test]
