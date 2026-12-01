@@ -376,6 +376,11 @@ fn first_argument_expression(text: &str, start: usize) -> Option<&str> {
     None
 }
 
+/// How many lines after a line ending in `(` a call's path literal may sit and still be read as
+/// that call's argument. Three covers rustfmt's `.route(` / `"/x",` / `get(h),` layout, the
+/// widest wrap the formatters produce for a single route declaration.
+const WRAPPED_CALL_LOOKAHEAD_LINES: usize = 3;
+
 /// Extract every boundary fragment in one file's text.
 pub fn scan_boundaries(path: &Path, text: &str, language: &str) -> Vec<Boundary> {
     let p = patterns();
@@ -393,14 +398,35 @@ pub fn scan_boundaries(path: &Path, text: &str, language: &str) -> Vec<Boundary>
         // Offset of this line within the original text, so a client call's continuation can be
         // checked past the end of the line the literal itself sits on.
         let line_offset = line.as_ptr() as usize - text.as_ptr() as usize;
+        // A call whose opening paren ends the line has its path literal on a following line
+        // (prettier, black and rustfmt all wrap long argument lists that way), out of reach of
+        // a per-line match. `wrapped` is this line plus a few after it, still sliced from the
+        // original text so every offset below stays relative to `line_offset`.
+        let wrapped = line.trim_end().ends_with('(').then(|| {
+            let last = lines[(n + WRAPPED_CALL_LOOKAHEAD_LINES).min(lines.len() - 1)];
+            &text[line_offset..last.as_ptr() as usize - text.as_ptr() as usize + last.len()]
+        });
 
         for (re, method_group, path_group, side) in &p.http {
-            for caps in re.captures_iter(line) {
+            // Matches inside `line` itself, plus — for a wrapped call — matches that start on
+            // this line and reach their path literal past its line break. Anything fully inside
+            // `line` is already in the first set, and a call starting on a later line is read by
+            // that line's own pass, so nothing is counted twice.
+            let continued = wrapped
+                .into_iter()
+                .flat_map(|h| re.captures_iter(h))
+                .filter(|caps| {
+                    caps.get(0).is_some_and(|m| m.start() < line.len())
+                        && caps
+                            .get(*path_group)
+                            .is_some_and(|m| m.start() >= line.len())
+                });
+            for caps in re.captures_iter(line).chain(continued) {
                 let Some(raw_match) = caps.get(*path_group) else {
                     continue;
                 };
                 let raw = raw_match.as_str();
-                if !looks_like_a_path(raw) {
+                if raw.contains('\n') || !looks_like_a_path(raw) {
                     continue;
                 }
                 let method = method_group
@@ -994,6 +1020,104 @@ mod tests {
     fn a_file_with_no_boundaries_produces_nothing() {
         assert!(scan("fn main() { println!(\"hello\"); }", "rust").is_empty());
         assert!(scan("", "rust").is_empty());
+    }
+
+    #[test]
+    fn a_call_wrapped_after_its_opening_paren_is_still_recorded() {
+        // Formatters (prettier, black, rustfmt) move the path literal onto the line after the
+        // opening paren once the arguments get long. The patterns are line-based, so a wrapped
+        // call matched nothing, and the unresolved-client fallback skipped it because the next
+        // character was a quote ("handled above"): no boundary at all, not even an unresolved one.
+        let cases: [(&str, &str, Side, &str, Option<&str>); 6] = [
+            (
+                "fetch(\n  \"/api/users\",\n  { method: \"POST\" },\n)",
+                "javascript",
+                Side::Consumes,
+                "/api/users",
+                None,
+            ),
+            (
+                "axios.post(\n  `/api/x/${id}`,\n  body,\n)",
+                "javascript",
+                Side::Consumes,
+                "POST /api/x/*",
+                Some("POST"),
+            ),
+            (
+                "@router.get(\n    \"/api/items\",\n    response_model=Item,\n)\ndef items(): ...",
+                "python",
+                Side::Provides,
+                "GET /api/items",
+                Some("GET"),
+            ),
+            (
+                ".route(\n    \"/api/stats\",\n    get(api_stats),\n)",
+                "rust",
+                Side::Provides,
+                "GET /api/stats",
+                Some("GET"),
+            ),
+            (
+                "app.get(\n  '/y',\n  handler)",
+                "javascript",
+                Side::Provides,
+                "GET /y",
+                Some("GET"),
+            ),
+            (
+                "fetch(\r\n  \"/api/crlf\"\r\n)",
+                "javascript",
+                Side::Consumes,
+                "/api/crlf",
+                None,
+            ),
+        ];
+        for (src, lang, side, key, method) in cases {
+            let bs = scan(src, lang);
+            assert_eq!(bs.len(), 1, "{src:?}: {bs:?}");
+            assert_eq!(bs[0].side, side, "{src:?}: {bs:?}");
+            assert_eq!(bs[0].key, key, "{src:?}: {bs:?}");
+            assert_eq!(bs[0].method.as_deref(), method, "{src:?}: {bs:?}");
+            assert_eq!(bs[0].line, 1, "the line the call starts on: {src:?}");
+        }
+    }
+
+    #[test]
+    fn a_wrapped_call_keeps_the_unicode_spelling_and_the_concatenation_rule() {
+        // Multi-byte text before and inside the wrapped literal must not skew the byte offsets
+        // the continuation check walks, and `raw` keeps the spelling the source wrote.
+        let bs = scan(
+            "// é — ünï\nconst r = fetch(\n  \"/api/Café/☃\"\n);",
+            "javascript",
+        );
+        assert_eq!(bs.len(), 1, "{bs:?}");
+        assert_eq!(bs[0].raw, "/api/Café/☃");
+        assert_eq!(bs[0].key, "/api/café/☃");
+        assert_eq!(bs[0].line, 2, "the line the call starts on");
+
+        // A wrapped literal that continues as an expression is unresolved, like an unwrapped one.
+        let bs = scan("fetch(\n  \"/api/users/\" + id,\n)", "javascript");
+        assert_eq!(bs.len(), 1, "{bs:?}");
+        assert!(bs[0].is_unresolved(), "{bs:?}");
+    }
+
+    #[test]
+    fn a_trailing_open_paren_does_not_double_count_or_invent_boundaries() {
+        // The wrapped-call look-ahead only adds matches that start on the line ending in `(` and
+        // reach past its line break; a call already complete on that line is read once.
+        let bs = scan("x = [fetch(\"/a\"), g(\n  1)]", "javascript");
+        assert_eq!(bs.len(), 1, "{bs:?}");
+        assert_eq!(bs[0].key, "/a");
+
+        // A wrapped literal that is not a path is still rejected, and a call opening on a later
+        // line is read once, by its own line.
+        assert!(scan("fetch(\n  \"click\"\n)", "javascript").is_empty());
+        let bs = scan("foo(\n  fetch(\n    \"/b\"\n  )\n)", "javascript");
+        assert_eq!(bs.len(), 1, "{bs:?}");
+        assert_eq!(bs[0].line, 2);
+
+        // An opening paren at the very end of the text has nothing to look ahead to.
+        assert!(scan("fetch(", "javascript").is_empty());
     }
 
     #[test]
