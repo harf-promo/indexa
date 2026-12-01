@@ -267,6 +267,128 @@ pub(crate) fn chunk_markdown(
     chunks
 }
 
+#[derive(Default)]
+enum FlowToken {
+    #[default]
+    Start,
+    Plain,
+    Quoted(u8),
+    AfterQuote,
+}
+
+#[derive(Default)]
+struct FrontmatterFlow {
+    depth: usize,
+    token: FlowToken,
+}
+
+impl FrontmatterFlow {
+    // Returns whether the value is still waiting for its first node on a later line.
+    fn start_value(&mut self, value: &str) -> bool {
+        let mut node = value.trim_start();
+        while node.starts_with(['&', '!']) {
+            node = node
+                .split_once([' ', '\t'])
+                .map_or("", |(_, rest)| rest.trim_start());
+        }
+        if node.starts_with(['{', '[']) {
+            self.scan(node);
+        }
+        node.is_empty() || node.starts_with('#')
+    }
+
+    // Track delimiters only in a flow value. Plain and quoted block values can
+    // contain literal brackets, and the metadata extractor preserves those.
+    fn scan(&mut self, line: &str) {
+        let mut bytes = line.bytes().peekable();
+        let mut separated = true;
+        while let Some(&byte) = bytes.peek() {
+            if let FlowToken::Quoted(quote) = self.token {
+                if !skip_yaml_quote(&mut bytes, quote) {
+                    break;
+                }
+                self.token = FlowToken::AfterQuote;
+                separated = false;
+                continue;
+            }
+            bytes.next();
+            match byte {
+                b'#' if separated => break,
+                b' ' | b'\t' => {
+                    separated = true;
+                    continue;
+                }
+                b'{' | b'[' => {
+                    self.depth += 1;
+                    self.token = FlowToken::Start;
+                }
+                b'}' | b']' => {
+                    self.depth -= 1;
+                    if self.depth == 0 {
+                        break;
+                    }
+                    self.token = FlowToken::Plain;
+                }
+                b',' => self.token = FlowToken::Start,
+                b':' if matches!(self.token, FlowToken::AfterQuote)
+                    || bytes.peek().is_none_or(u8::is_ascii_whitespace) =>
+                {
+                    self.token = FlowToken::Start;
+                }
+                b'?' if matches!(self.token, FlowToken::Start)
+                    && bytes.peek().is_none_or(u8::is_ascii_whitespace) => {}
+                b'&' | b'!' if matches!(self.token, FlowToken::Start) => {
+                    if byte == b'!' && bytes.next_if_eq(&b'<').is_some() {
+                        for item in bytes.by_ref() {
+                            if item == b'>' {
+                                break;
+                            }
+                        }
+                    } else {
+                        while bytes
+                            .next_if(|b| {
+                                !matches!(b, b' ' | b'\t' | b',' | b'[' | b']' | b'{' | b'}')
+                            })
+                            .is_some()
+                        {}
+                    }
+                }
+                b'\'' | b'"' if matches!(self.token, FlowToken::Start) => {
+                    self.token = FlowToken::Quoted(byte);
+                }
+                _ => self.token = FlowToken::Plain,
+            }
+            separated = false;
+        }
+    }
+}
+
+fn skip_yaml_quote(bytes: &mut std::iter::Peekable<std::str::Bytes<'_>>, quote: u8) -> bool {
+    while let Some(byte) = bytes.next() {
+        if byte == b'\\' && quote == b'"' {
+            bytes.next();
+        } else if byte == quote && (quote != b'\'' || bytes.next_if_eq(&quote).is_none()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_frontmatter_field(line: &str) -> Option<(&str, &str)> {
+    if !line.starts_with(['\'', '"']) {
+        return line.split_once(':');
+    }
+    // A quoted key can contain colons. Keep its original spelling so it
+    // remains outside the set of fields the extractor lifts.
+    let mut bytes = line.bytes().peekable();
+    let quote = bytes.next()?;
+    if !skip_yaml_quote(&mut bytes, quote) {
+        return None;
+    }
+    let (key, rest) = line.split_at(line.len() - bytes.len());
+    Some((key, rest.trim_start().strip_prefix(':')?))
+}
+
 /// Split a leading YAML frontmatter block (`---` … `---`) from the markdown body.
 ///
 /// Returns `(Some("key: val · …"), body)` when a *closed* frontmatter block is present,
@@ -279,6 +401,8 @@ fn split_frontmatter(raw: &str) -> (Option<String>, String) {
     }
     let mut fields: Vec<String> = Vec::new();
     let mut root_indent = None;
+    let mut flow = FrontmatterFlow::default();
+    let mut value_on_next_line = false;
     let mut closed = false;
     let mut consumed = 1; // the opening "---"
     for line in raw.lines().skip(1) {
@@ -288,6 +412,10 @@ fn split_frontmatter(raw: &str) -> (Option<String>, String) {
             break;
         }
         let content = line.trim_start();
+        if flow.depth > 0 {
+            flow.scan(line);
+            continue;
+        }
         if content.is_empty() || content.starts_with('#') {
             continue;
         }
@@ -302,10 +430,16 @@ fn split_frontmatter(raw: &str) -> (Option<String>, String) {
             continue;
         }
         let indent = line.len() - content.len();
-        if indent != *root_indent.get_or_insert(indent) {
+        let root = *root_indent.get_or_insert(indent);
+        if indent != root {
+            if value_on_next_line && indent > root {
+                value_on_next_line = flow.start_value(content);
+            }
             continue;
         }
-        if let Some((k, v)) = content.split_once(':') {
+        value_on_next_line = false;
+        if let Some((k, v)) = split_frontmatter_field(content) {
+            value_on_next_line = flow.start_value(v);
             let key = k.trim().to_ascii_lowercase();
             if matches!(
                 key.as_str(),
@@ -501,6 +635,77 @@ mod tests {
             assert_eq!(extracted.chunks[1].text, "The actual content.");
             assert_eq!(extracted.chunks[1].seq, 1);
         }
+    }
+
+    #[test]
+    fn markdown_ignores_nested_frontmatter_flow_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flow.md");
+        std::fs::write(
+            &path,
+            r#"---
+title: "Overview"
+layout: {
+author: Nested editor,
+}
+date: 2026-06-16
+---
+
+# Body
+
+The actual content."#,
+        )
+        .unwrap();
+
+        let extracted = MarkdownParser.parse(&path).unwrap();
+        let [metadata, body] = extracted.chunks.as_slice() else {
+            panic!("expected a metadata chunk and a body chunk");
+        };
+        assert_eq!(metadata.heading, "frontmatter");
+        assert_eq!(metadata.text, "title: Overview · date: 2026-06-16");
+        assert_eq!(metadata.seq, 0);
+        assert_eq!(body.heading, "Body");
+        assert_eq!(body.text, "The actual content.");
+        assert_eq!(body.seq, 1);
+    }
+
+    #[test]
+    fn frontmatter_flow_tracks_nested_delimiters_and_quoted_syntax() {
+        let raw = r#"---
+&metadata !!map
+  title: "Overview ["
+  layout: &layout !!map { # } ]
+  note: "Escaped \" quote
+  } on a continuation",
+  path: https://example.test/x#fragment,
+  editors: [
+  { note: 'It''s a literal ] and }',
+  author: Nested map editor },
+  ],
+  description: Nested description,
+  }
+  tags: [rust, indexing]
+  author: O'Brien
+  description: Plain [bracket
+---
+# Body"#;
+        let (metadata, body) = split_frontmatter(raw);
+        assert_eq!(
+            metadata.as_deref(),
+            Some(
+                "title: Overview [ · tags: [rust, indexing] · author: O'Brien · description: Plain [bracket"
+            )
+        );
+        assert_eq!(body, "# Body");
+    }
+
+    #[test]
+    fn frontmatter_flow_can_start_on_the_next_line_after_a_quoted_key() {
+        let raw = "---\n'settings: layout': # map follows\n  {\nauthor: Nested editor\n  }\ntitle: Overview\n---\nBody";
+        assert_eq!(
+            split_frontmatter(raw),
+            (Some("title: Overview".into()), "Body".into())
+        );
     }
 
     #[test]
