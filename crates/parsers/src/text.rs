@@ -270,7 +270,7 @@ pub(crate) fn chunk_markdown(
 /// Split a leading YAML frontmatter block (`---` … `---`) from the markdown body.
 ///
 /// Returns `(Some("key: val · …"), body)` when a *closed* frontmatter block is present,
-/// lifting the common `title`/`tags`/`date`/`description`/`author` keys so they become
+/// lifting the top-level `title`/`tags`/`date`/`description`/`author` keys so they become
 /// searchable; arbitrary nested YAML is ignored. Returns `(None, raw)` when there is no
 /// frontmatter (or it is never closed), leaving a leading `---` horizontal rule intact.
 fn split_frontmatter(raw: &str) -> (Option<String>, String) {
@@ -278,6 +278,7 @@ fn split_frontmatter(raw: &str) -> (Option<String>, String) {
         return (None, raw.to_owned());
     }
     let mut fields: Vec<String> = Vec::new();
+    let mut root_indent = None;
     let mut closed = false;
     let mut consumed = 1; // the opening "---"
     for line in raw.lines().skip(1) {
@@ -286,7 +287,25 @@ fn split_frontmatter(raw: &str) -> (Option<String>, String) {
             closed = true;
             break;
         }
-        if let Some((k, v)) = line.split_once(':') {
+        let content = line.trim_start();
+        if content.is_empty() || content.starts_with('#') {
+            continue;
+        }
+        // A standalone anchor or tag can precede the root mapping.
+        if root_indent.is_none()
+            && content.starts_with(['&', '!'])
+            && content
+                .split_ascii_whitespace()
+                .take_while(|word| !word.starts_with('#'))
+                .all(|word| word.starts_with(['&', '!']))
+        {
+            continue;
+        }
+        let indent = line.len() - content.len();
+        if indent != *root_indent.get_or_insert(indent) {
+            continue;
+        }
+        if let Some((k, v)) = content.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             if matches!(
                 key.as_str(),
@@ -447,6 +466,75 @@ mod tests {
             .join(" ");
         assert!(body.contains("actual content"), "{body}");
         assert!(!body.contains("---"), "fence leaked into body: {body}");
+    }
+
+    #[test]
+    fn markdown_ignores_nested_frontmatter_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested.md");
+        let metadata = [
+            "layout:",
+            "  title: Nested title",
+            "  tags: [nested]",
+            "title: My Post",
+            "tags: [rust, indexing]",
+            "Date: 2026-06-16",
+            "description: 'A short description'",
+            "author: An Author",
+        ];
+        for indent in ["", "  "] {
+            let metadata = metadata.map(|line| format!("{indent}{line}")).join("\n");
+            std::fs::write(
+                &path,
+                format!("---\n# Metadata\n{metadata}\n---\n\n# Body\n\nThe actual content."),
+            )
+            .unwrap();
+
+            let extracted = MarkdownParser.parse(&path).unwrap();
+            assert_eq!(extracted.chunks.len(), 2);
+            assert_eq!(extracted.chunks[0].heading, "frontmatter");
+            assert_eq!(
+                extracted.chunks[0].text,
+                "title: My Post · tags: [rust, indexing] · date: 2026-06-16 · description: A short description · author: An Author"
+            );
+            assert_eq!(extracted.chunks[1].heading, "Body");
+            assert_eq!(extracted.chunks[1].text, "The actual content.");
+            assert_eq!(extracted.chunks[1].seq, 1);
+        }
+    }
+
+    #[test]
+    fn markdown_lifts_frontmatter_after_root_anchor() {
+        assert_markdown_root_property("&metadata");
+    }
+
+    #[test]
+    fn markdown_lifts_frontmatter_after_root_tag() {
+        assert_markdown_root_property("!!map # Metadata mapping");
+        assert_markdown_root_property("!<tag:yaml.org,2002:map>");
+    }
+
+    fn assert_markdown_root_property(property: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("root-property.md");
+        std::fs::write(
+            &path,
+            format!(
+                "---\n{property}\n  title: \"Overview\"\n  layout:\n    author: Nested editor\n  author: 'Editor'\n---\n\n# Body\n\nThe actual content."
+            ),
+        )
+        .unwrap();
+
+        let extracted = MarkdownParser.parse(&path).unwrap();
+        let [metadata, body] = extracted.chunks.as_slice() else {
+            panic!("expected a metadata chunk and a body chunk for {property}");
+        };
+        assert_eq!(metadata.heading, "frontmatter");
+        assert_eq!(metadata.text, "title: Overview · author: Editor");
+        assert_eq!(metadata.seq, 0);
+        assert_eq!(body.heading, "Body");
+        assert_eq!(body.text, "The actual content.");
+        assert_eq!(body.seq, 1);
     }
 
     #[test]
