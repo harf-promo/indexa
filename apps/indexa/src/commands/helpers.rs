@@ -840,6 +840,149 @@ mod tests {
     use indexa_core::config::Config;
     use std::path::PathBuf;
 
+    mod serve_startup {
+        use indexa_core::store::{ChunkRecord, Store};
+        use std::{cell::RefCell, path::PathBuf, sync::Arc};
+
+        use super::Config;
+
+        thread_local! {
+            static DB_PATH: RefCell<PathBuf> = RefCell::default();
+            static EMBEDDER_MODEL: RefCell<String> = RefCell::default();
+            static WEB_CONFIG: RefCell<Option<(Config, PathBuf)>> = RefCell::default();
+        }
+
+        // Run the real CLI command with an injected database path and without starting HTTP
+        // or changing process environment. Capture the effective inputs at the web boundary.
+        mod serve {
+            use super::indexa_web;
+            mod std {
+                pub use ::std::{path, sync};
+                pub mod env {
+                    pub unsafe fn set_var(_: &str, _: &str) {}
+                }
+            }
+            include!("serve.rs");
+        }
+
+        mod helpers {
+            use super::{Config, PathBuf, DB_PATH, EMBEDDER_MODEL};
+
+            pub fn require_index_db() -> anyhow::Result<Option<PathBuf>> {
+                Ok(Some(DB_PATH.with(|path| path.borrow().clone())))
+            }
+
+            pub fn build_embedder(
+                cfg: &Config,
+                model_override: Option<&str>,
+            ) -> anyhow::Result<Box<dyn indexa_embed::Embedder + Send + Sync>> {
+                EMBEDDER_MODEL.with(|model| {
+                    *model.borrow_mut() = model_override.unwrap_or(&cfg.embedding.model).into();
+                });
+                crate::commands::helpers::build_embedder(cfg, model_override)
+            }
+
+            pub(crate) use crate::commands::helpers::build_llm;
+        }
+
+        mod indexa_web {
+            use super::{Arc, Config, PathBuf, Store, WEB_CONFIG};
+
+            pub async fn serve_with_config_path(
+                _port: u16,
+                _host: &str,
+                _store: Store,
+                _embedder: Arc<dyn indexa_embed::Embedder + Send + Sync>,
+                _llm: Arc<dyn indexa_llm::Generator + Send + Sync>,
+                config: Config,
+                path: PathBuf,
+            ) -> anyhow::Result<()> {
+                WEB_CONFIG.with(|captured| *captured.borrow_mut() = Some((config, path)));
+                Ok(())
+            }
+        }
+
+        #[tokio::test]
+        async fn web_freshness_uses_the_model_selected_at_startup() {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("index.db");
+            DB_PATH.with(|path| *path.borrow_mut() = db.clone());
+            let settings_path = dir.path().join("settings.toml");
+            let mut store = Store::open(&db).unwrap();
+            let mut paths = Vec::new();
+            for (file, model) in [("member.txt", Some("model-a")), ("legacy.txt", None)] {
+                let path = dir.path().join(file);
+                std::fs::write(&path, "synthetic content").unwrap();
+                let path = path.to_str().unwrap().to_owned();
+                store
+                    .upsert_chunks(&[ChunkRecord {
+                        entry_path: path.clone(),
+                        seq: 0,
+                        heading: String::new(),
+                        text: "synthetic content".into(),
+                        language: None,
+                        embedding: Some(vec![0.1; 8]),
+                        embed_model: model.map(str::to_owned),
+                        content_hash: None,
+                    }])
+                    .unwrap();
+                paths.push(path);
+            }
+            store
+                .db_connection()
+                .execute("UPDATE chunks SET indexed_at = 4102444800", [])
+                .unwrap();
+            let pack_id = store.create_pack("fixture", None).unwrap();
+            store.add_pack_paths(&pack_id, &paths).unwrap();
+
+            let mut cfg = Config::default();
+            cfg.embedding.model = "model-a".into();
+            for (model_override, describer_model, expected) in [
+                (None, "original", Vec::new()),
+                (Some("model-a"), "original", Vec::new()),
+                (None, "unrelated-change", Vec::new()),
+                (Some("model-b"), "original", vec![paths[0].clone()]),
+            ] {
+                cfg.describer.model = describer_model.into();
+                indexa_core::config::save(&cfg, &settings_path).unwrap();
+                serve::cmd_serve(
+                    7620,
+                    "localhost".into(),
+                    model_override.map(str::to_owned),
+                    None,
+                    &cfg,
+                    &settings_path,
+                )
+                .await
+                .unwrap();
+                let (runtime, path) = WEB_CONFIG.with(|cfg| cfg.borrow_mut().take().unwrap());
+                let embedder_model = EMBEDDER_MODEL.with(|model| model.borrow().clone());
+                assert_eq!(embedder_model, model_override.unwrap_or("model-a"));
+                assert_eq!(path, settings_path);
+                let saved = indexa_core::config::load(&path).unwrap();
+                assert_eq!(saved.embedding.model, "model-a");
+                assert_eq!(runtime.describer.model, describer_model);
+
+                let runtime_model = Some(runtime.embedding.model.as_str());
+                let pack_stale = store
+                    .stale_pack_paths_for_model(&pack_id, runtime_model)
+                    .unwrap();
+                let (citations, stale_count, _) = indexa_query::staleness::stale_paths_for_model(
+                    &store,
+                    paths.iter().map(String::as_str),
+                    runtime_model,
+                );
+                assert_eq!(
+                    (pack_stale, stale_count),
+                    (expected.clone(), expected.len()),
+                    "web model {}, embedder model {embedder_model}",
+                    runtime.embedding.model,
+                );
+                assert_eq!(citations, expected.into_iter().collect());
+            }
+        }
+    }
+
     #[test]
     fn build_embedder_follows_the_configured_provider() {
         // The CLI summarize/worker paths used to construct OllamaEmbedder directly, so an

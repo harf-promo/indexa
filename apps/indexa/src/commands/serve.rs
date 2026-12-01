@@ -27,8 +27,14 @@ pub(crate) async fn cmd_serve(
 
     let store = indexa_core::store::Store::open(&db_path)?;
 
+    // Keep the running embedder, freshness checks, and stored vector provenance on the same
+    // model. Settings still read and write the original config file through `config_path`.
+    let mut runtime_config = cfg.clone();
+    if let Some(model) = embed_model_flag {
+        runtime_config.embedding.model = model;
+    }
     let embedder: Arc<dyn indexa_embed::Embedder + Send + Sync + 'static> =
-        Arc::from(build_embedder(cfg, embed_model_flag.as_deref())?);
+        Arc::from(build_embedder(&runtime_config, None)?);
     let llm: Arc<dyn indexa_llm::Generator + Send + Sync + 'static> =
         Arc::from(build_llm(cfg, llm_model_flag.as_deref())?);
 
@@ -39,7 +45,7 @@ pub(crate) async fn cmd_serve(
         store,
         embedder,
         llm,
-        cfg.clone(),
+        runtime_config,
         config_path.to_path_buf(),
     )
     .await

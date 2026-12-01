@@ -902,11 +902,11 @@ mod tests {
     // ── Test scaffolding ────────────────────────────────────────────────────────
     // Stub AI backends: the handlers exercised below (stats/search/keys) never call
     // them, but `AppState` requires concrete trait objects.
-    struct StubEmbedder;
+    struct StubEmbedder(f32);
     #[async_trait::async_trait]
     impl Embedder for StubEmbedder {
         async fn embed(&self, _text: &str) -> anyhow::Result<Vec<f32>> {
-            Ok(vec![0.0; 8])
+            Ok(vec![self.0; 8])
         }
         fn dim(&self) -> usize {
             8
@@ -974,7 +974,7 @@ mod tests {
     }
 
     fn state_with_db(store: Store, db_path: PathBuf) -> AppState {
-        state_with_embedder(store, db_path, Arc::new(StubEmbedder))
+        state_with_embedder(store, db_path, Arc::new(StubEmbedder(0.0)))
     }
 
     /// An `AppState` whose store lives in a real temp FILE rather than `:memory:`.
@@ -1814,6 +1814,104 @@ mod tests {
             body.contains("stale_files=\"1\""),
             "expected stale_files=\"1\" in the export header, got: {body}"
         );
+    }
+
+    #[tokio::test]
+    async fn api_packs_refresh_replaces_vectors_from_a_different_runtime_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().canonicalize().unwrap().join("member.txt");
+        std::fs::write(
+            &file,
+            "Synthetic content for the pack refresh fixture. ".repeat(40),
+        )
+        .unwrap();
+        let path = file.to_str().unwrap();
+        let db_path = dir.path().join("index.db");
+        let mut store = Store::open(&db_path).unwrap();
+        store
+            .upsert_chunks(&[chunk(path, 0, "seed chunk")])
+            .unwrap();
+        store
+            .upsert_summary(&summary(path, "file", None, 0))
+            .unwrap();
+        let pack = store.create_pack("fixture", None).unwrap();
+        store.add_pack_paths(&pack, &[path.to_owned()]).unwrap();
+
+        let mut state = state_with_db(store, db_path);
+        let config = Arc::make_mut(&mut state.config);
+        config.embedding.model = "model-a".into();
+        config.embedding.dim = 8;
+        config.resource.headroom_gb = 0.001;
+
+        let refresh = |state: AppState| async move {
+            let app = build_router(state.clone(), 7620);
+            let (status, json) =
+                post_json(app, "/api/packs/fixture/refresh", serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            let id =
+                uuid::Uuid::parse_str(json["job_id"].as_str().expect("refresh job ID")).unwrap();
+            let handle = state.jobs.read().await.get(&id).unwrap().clone();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while handle.status() == JobStatus::Running {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("pack refresh completed");
+            let events = handle.history_snapshot();
+            assert_eq!(handle.status(), JobStatus::Done, "{events:?}");
+        };
+
+        // Generate model A's cached vectors with the same hashes the next refresh will ask for.
+        refresh(state.clone()).await;
+        let old_embeddings = {
+            let store = state.store.lock().await;
+            store
+                .db_connection()
+                .execute("UPDATE chunks SET indexed_at = 4102444800", [])
+                .unwrap();
+            let cached = store
+                .cached_embeddings_by_hash_for_model(path, "model-a")
+                .unwrap();
+            assert!(!cached.is_empty());
+            assert!(cached.values().all(|vector| vector == &[0.0; 8]));
+            cached
+        };
+
+        Arc::make_mut(&mut state.config).embedding.model = "model-b".into();
+        state.embedder = Arc::new(StubEmbedder(0.25));
+        let app = build_router(state.clone(), 7620);
+        let export = Request::get("/api/packs/fixture/export?format=xml")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(export).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("stale_files=\"1\""), "{body}");
+
+        refresh(state.clone()).await;
+        {
+            let store = state.store.lock().await;
+            let new_embeddings = store
+                .cached_embeddings_by_hash_for_model(path, "model-b")
+                .unwrap();
+            assert_eq!(new_embeddings.len(), old_embeddings.len());
+            for hash in old_embeddings.keys() {
+                assert_eq!(new_embeddings[hash], [0.25; 8]);
+            }
+            let wrong_model_rows: i64 = store.db_connection().query_row(
+                "SELECT COUNT(*) FROM chunks WHERE entry_path = ?1 AND embed_model IS NOT 'model-b'",
+                [path], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(wrong_model_rows, 0);
+        }
+        let (status, json) =
+            post_json(app, "/api/packs/fixture/refresh", serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json, serde_json::json!({ "stale_files": 0 }));
     }
 
     #[tokio::test]
