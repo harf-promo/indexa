@@ -24,7 +24,7 @@
 //! This module is pure functions over text: no store, no config, no I/O. Persistence and the
 //! join live elsewhere.
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::ops::Range;
@@ -126,6 +126,7 @@ impl Boundary {
 struct Patterns {
     /// `(regex, method capture group, path capture group, side)`.
     http: Vec<(Regex, Option<usize>, usize, Side)>,
+    wrapped_http_heads: RegexSet,
     /// Client-call heads only — the same receivers as the `## clients` entries in `http` above,
     /// but the pattern stops at the opening `(` instead of requiring a quote to follow. Used as
     /// a fallback when a call's first argument does not start with a literal, so `fetch(url)`
@@ -143,15 +144,21 @@ fn patterns() -> &'static Patterns {
     static P: OnceLock<Patterns> = OnceLock::new();
     P.get_or_init(|| {
         let r = |s: &str| Regex::new(s).expect("boundary pattern must compile");
+        let mut wrapped_http_heads = Vec::new();
+        let mut http = |head: &str, tail: &str| {
+            let opener = format!(r"{head}\s*\(");
+            wrapped_http_heads.push(format!("{opener}$"));
+            r(&format!("{opener}{tail}"))
+        };
         Patterns {
             http: vec![
                 // ── servers ──
                 // Python: FastAPI / Flask / Starlette decorators.
-                (r(r#"@\w+\.(get|post|put|patch|delete|head|options|websocket)\s*\(\s*["']([^"']+)["']"#), Some(1), 2, Side::Provides),
-                (r(r#"@\w+\.route\s*\(\s*["']([^"']+)["']"#), None, 1, Side::Provides),
+                (http(r#"@\w+\.(get|post|put|patch|delete|head|options|websocket)"#, r#"\s*["']([^"']+)["']"#), Some(1), 2, Side::Provides),
+                (http(r#"@\w+\.route"#, r#"\s*["']([^"']+)["']"#), None, 1, Side::Provides),
                 // Rust: Axum/Actix `.route("/x", get(h))`, Rocket/Actix attributes.
-                (r(r#"\.route\s*\(\s*"([^"]+)"\s*,\s*(get|post|put|patch|delete)"#), Some(2), 1, Side::Provides),
-                (r(r#"#\[(get|post|put|patch|delete)\s*\(\s*"([^"]+)"\s*\)\]"#), Some(1), 2, Side::Provides),
+                (http(r#"\.route"#, r#"\s*"([^"]+)"\s*,\s*(get|post|put|patch|delete)"#), Some(2), 1, Side::Provides),
+                (http(r#"#\[(get|post|put|patch|delete)"#, r#"\s*"([^"]+)"\s*\)\]"#), Some(1), 2, Side::Provides),
                 // Express / Koa / Fastify. The RECEIVER NAME is the only thing separating a
                 // server route from a client call — `app.get` declares, `axios.get` calls, and
                 // the rest of the line is identical.
@@ -161,20 +168,22 @@ fn patterns() -> &'static Patterns {
                 // once correctly as a Python route, once again as an Express one. Rust's regex
                 // has no lookbehind, so the preceding character is excluded explicitly. It also
                 // stops `myapp.get(...)` from being read as `app.get(...)`.
-                (r(r#"(?:^|[^@\w.])(?:app|router|server|mux|api_router)\.(get|post|put|patch|delete|all|use)\s*\(\s*["'`]([^"'`]+)["'`]"#), Some(1), 2, Side::Provides),
+                (http(r#"(?:^|[^@\w.])(?:app|router|server|mux|api_router)\.(get|post|put|patch|delete|all|use)"#, r#"\s*["'`]([^"'`]+)["'`]"#), Some(1), 2, Side::Provides),
                 // Go net/http and chi.
-                (r(r#"HandleFunc\s*\(\s*"([^"]+)""#), None, 1, Side::Provides),
+                (http(r#"HandleFunc"#, r#"\s*"([^"]+)""#), None, 1, Side::Provides),
                 // Spring.
-                (r(r#"@(Get|Post|Put|Patch|Delete|Request)Mapping\s*\(\s*(?:value\s*=\s*)?"([^"]+)""#), Some(1), 2, Side::Provides),
+                (http(r#"@(Get|Post|Put|Patch|Delete|Request)Mapping"#, r#"\s*(?:value\s*=\s*)?"([^"]+)""#), Some(1), 2, Side::Provides),
                 // ASP.NET.
-                (r(r#"\[Http(Get|Post|Put|Patch|Delete)\s*\(\s*"([^"]+)"\s*\)\]"#), Some(1), 2, Side::Provides),
+                (http(r#"\[Http(Get|Post|Put|Patch|Delete)"#, r#"\s*"([^"]+)"\s*\)\]"#), Some(1), 2, Side::Provides),
 
                 // ── clients ──
-                (r(r#"\bfetch\s*\(\s*["'`]([^"'`]+)["'`]"#), None, 1, Side::Consumes),
-                (r(r#"\b(?:axios|http|client|api)\.(get|post|put|patch|delete)\s*\(\s*["'`]([^"'`]+)["'`]"#), Some(1), 2, Side::Consumes),
-                (r(r#"\brequests\.(get|post|put|patch|delete)\s*\(\s*["']([^"']+)["']"#), Some(1), 2, Side::Consumes),
-                (r(r#"\bnew WebSocket\s*\(\s*["'`]([^"'`]+)["'`]"#), None, 1, Side::Consumes),
+                (http(r#"\bfetch"#, r#"\s*["'`]([^"'`]+)["'`]"#), None, 1, Side::Consumes),
+                (http(r#"\b(?:axios|http|client|api)\.(get|post|put|patch|delete)"#, r#"\s*["'`]([^"'`]+)["'`]"#), Some(1), 2, Side::Consumes),
+                (http(r#"\brequests\.(get|post|put|patch|delete)"#, r#"\s*["']([^"']+)["']"#), Some(1), 2, Side::Consumes),
+                (http(r#"\bnew WebSocket"#, r#"\s*["'`]([^"'`]+)["'`]"#), None, 1, Side::Consumes),
             ],
+            wrapped_http_heads: RegexSet::new(wrapped_http_heads)
+                .expect("wrapped boundary head patterns must compile"),
             http_client_head: vec![
                 (r(r#"\bfetch\s*\("#), None),
                 (r(r#"\b(?:axios|http|client|api)\.(get|post|put|patch|delete)\s*\("#), Some(1)),
@@ -387,6 +396,7 @@ struct WrappedCall<'a> {
     window: Cow<'a, str>,
     literal: Range<usize>,
     open_end: usize,
+    concatenated: bool,
 }
 
 fn wrapped_call<'a>(
@@ -409,6 +419,14 @@ fn wrapped_call<'a>(
         let plain_wrap =
             lines[0][open + 1..].trim().is_empty() && rest.starts_with(['"', '\'', '`']);
         if !has_comment && !plain_wrap {
+            return None;
+        }
+        // Ordinary wrapping can look like an argument. Only parse when this opener
+        // can also match one of the boundary patterns.
+        if !patterns()
+            .wrapped_http_heads
+            .is_match(&lines[0][..open + 1])
+        {
             return None;
         }
         let tree = tree
@@ -444,15 +462,25 @@ fn wrapped_call<'a>(
             }
             arg = arg.next_sibling()?;
         }
-        if !matches!(arg.kind(), "string" | "string_literal" | "template_string")
-            || arg.start_position().row == paren.start_position().row
-            || arg.end_byte() > end
+        let mut literal = arg;
+        if plain_wrap {
+            while matches!(literal.kind(), "binary_expression" | "binary_operator")
+                && literal.child_by_field_name("operator")?.kind() == "+"
+            {
+                literal = literal.child_by_field_name("left")?;
+            }
+        }
+        if !matches!(
+            literal.kind(),
+            "string" | "string_literal" | "template_string"
+        ) || literal.start_position().row == paren.start_position().row
+            || literal.end_byte() > end
             || arg.has_error()
-            || arg.end_byte() - arg.start_byte() < 2
+            || literal.end_byte() - literal.start_byte() < 2
         {
             return None;
         }
-        let quote = arg.start_byte() - offset;
+        let quote = literal.start_byte() - offset;
         let window = if has_comment {
             let mut joined = window.to_owned();
             // Keep byte offsets into the original source valid for raw and continuation checks.
@@ -463,8 +491,9 @@ fn wrapped_call<'a>(
         };
         Some(WrappedCall {
             window,
-            literal: quote + 1..arg.end_byte() - offset - 1,
+            literal: quote + 1..literal.end_byte() - offset - 1,
             open_end: start + 1,
+            concatenated: arg != literal,
         })
     })
 }
@@ -492,6 +521,9 @@ pub fn scan_boundaries(path: &Path, text: &str, language: &str) -> Vec<Boundary>
 
         for (re, method_group, path_group, side) in &p.http {
             let extra = wrapped.as_ref().and_then(|call| {
+                if call.concatenated && *side == Side::Provides {
+                    return None;
+                }
                 re.captures_iter(&call.window).find(|caps| {
                     caps.get(*path_group)
                         .is_some_and(|path| path.range() == call.literal)
@@ -904,6 +936,129 @@ mod tests {
         );
         assert_eq!(rows[1].method.as_deref(), Some("POST"));
         assert_eq!(rows[1].side, Side::Consumes);
+    }
+
+    #[test]
+    #[ignore]
+    fn measure_benign_wrapped_calls() {
+        use std::{hint::black_box, time::Instant};
+
+        for (label, block) in [
+            ("ordinary", "const value = format(\n    \"a label\",\n);\n"),
+            ("comment", "/* format(\n    \"a label\",\n); */\n"),
+            (
+                "boundary-like comment",
+                "/* fetch(\n    \"/ghost\",\n); */\n",
+            ),
+            ("string", "const note = `format(\n    \"a label\",\n);`;\n"),
+            ("control", "const value = format(\"a label\");\n"),
+        ] {
+            let text = block.repeat(2_000);
+            let lines: Vec<_> = text.lines().collect();
+            let tree = OnceCell::new();
+            for (n, line) in lines.iter().enumerate() {
+                let offset = line.as_ptr() as usize - text.as_ptr() as usize;
+                black_box(wrapped_call(
+                    &text,
+                    "javascript",
+                    &tree,
+                    offset,
+                    &lines[n..],
+                ));
+            }
+            assert!(scan(&text, "javascript").is_empty());
+            let mut timings: Vec<_> = (0..21)
+                .map(|_| {
+                    let start = Instant::now();
+                    black_box(scan(black_box(&text), "javascript"));
+                    start.elapsed()
+                })
+                .collect();
+            timings.sort_unstable();
+            println!(
+                "{label}: {} bytes, {} lines, parses={}, median={:?}",
+                text.len(),
+                lines.len(),
+                usize::from(tree.get().is_some()),
+                timings[10]
+            );
+        }
+    }
+
+    #[test]
+    fn wrapped_quote_leading_concatenation_keeps_an_unresolved_consumer() {
+        for (src, language, raw, method) in [
+            (
+                "fetch(\n    \"https://example.test/items/\" + path,\n);",
+                "javascript",
+                "https://example.test/items/",
+                None,
+            ),
+            (
+                "requests.post(\n    '/items/'\n    + item_id,\n)",
+                "python",
+                "/items/",
+                Some("POST"),
+            ),
+        ] {
+            let rows = scan(src, language);
+            assert_eq!(rows.len(), 1, "{src}: {rows:?}");
+            let row = &rows[0];
+            assert_eq!(
+                (row.kind, row.side, row.line),
+                (BoundaryKind::Http, Side::Consumes, 1)
+            );
+            assert_eq!((row.raw.as_str(), row.method.as_deref()), (raw, method));
+            assert!(row.is_unresolved(), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn plain_wrapped_openers_in_comments_and_strings_emit_no_rows() {
+        for (language, src) in [
+            (
+                "javascript",
+                "const labels = [\n // fetch(\n '/ghost',\n];\n",
+            ),
+            ("javascript", "/* fetch(\n    '/ghost',\n); */"),
+            (
+                "javascript",
+                "const note = `axios.post(\n    '/ghost' + id,\n);`;",
+            ),
+            (
+                "javascript",
+                "app.get(\n    '/items/' + id,\n    handler,\n);",
+            ),
+            (
+                "python",
+                "note = \"\"\"\n@router.get(\n    '/ghost',\n)\n\"\"\"",
+            ),
+            (
+                "rust",
+                "const NOTE: &str = r#\".route(\n    \"/ghost\", get(item),\n)\"#;",
+            ),
+            (
+                "javascript",
+                "const label = format(\n    '/ghost' + id,\n);",
+            ),
+        ] {
+            let rows = scan(src, language);
+            assert!(rows.is_empty(), "{src}: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn wrapped_non_quote_leading_concatenation_keeps_the_expression() {
+        let rows = scan(
+            "axios.post(\n    baseUrl + \"/items/\" + itemId,\n    payload,\n);",
+            "javascript",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].line, 1);
+        assert_eq!(rows[0].side, Side::Consumes);
+        assert_eq!(rows[0].raw, "baseUrl + \"/items/\" + itemId");
+        assert_eq!(rows[0].method.as_deref(), Some("POST"));
+        assert!(rows[0].is_unresolved());
     }
 
     #[test]
