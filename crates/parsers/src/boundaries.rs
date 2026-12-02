@@ -11,8 +11,8 @@
 //! Deliberate. A boundary **is a string** — a route path, an exported symbol name — and the
 //! string is what has to match. Parsing tells you `save_animation` is a function; only the
 //! literal tells you it answers `POST /api/models/*/animation`.
-//! For a wrapped HTTP call, the language grammar distinguishes intervening comments from
-//! comment markers inside literals. The path and method still come from the source text.
+//! For a wrapped HTTP call, the language grammar identifies the opener, argument comments,
+//! and path literal. The path and method still come from the source text.
 //!
 //! # What this refuses to do
 //!
@@ -25,6 +25,7 @@
 //! join live elsewhere.
 
 use regex::Regex;
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::ops::Range;
 use std::path::Path;
@@ -382,19 +383,19 @@ fn first_argument_expression(text: &str, start: usize) -> Option<&str> {
 
 // The grammar identifies real argument trivia, including Rust's nested comments. The
 // existing HTTP patterns still decide which calls and literal spellings are boundaries.
-struct CommentedCall {
-    window: String,
+struct WrappedCall<'a> {
+    window: Cow<'a, str>,
     literal: Range<usize>,
     open_end: usize,
 }
 
-fn commented_call(
-    text: &str,
+fn wrapped_call<'a>(
+    text: &'a str,
     language: &str,
     tree: &OnceCell<Option<tree_sitter::Tree>>,
     offset: usize,
     lines: &[&str],
-) -> Option<CommentedCall> {
+) -> Option<WrappedCall<'a>> {
     if lines.len() == 1 {
         return None;
     }
@@ -404,7 +405,10 @@ fn commented_call(
     let window = &text[offset..end];
     lines[0].match_indices('(').find_map(|(open, _)| {
         let rest = window[open + 1..].trim_start();
-        if !(rest.starts_with("//") || rest.starts_with("/*") || rest.starts_with('#')) {
+        let has_comment = rest.starts_with("//") || rest.starts_with("/*") || rest.starts_with('#');
+        let plain_wrap =
+            lines[0][open + 1..].trim().is_empty() && rest.starts_with(['"', '\'', '`']);
+        if !has_comment && !plain_wrap {
             return None;
         }
         let tree = tree
@@ -431,7 +435,7 @@ fn commented_call(
         let is_comment = |node: tree_sitter::Node| {
             matches!(node.kind(), "comment" | "line_comment" | "block_comment")
         };
-        if !is_comment(arg) {
+        if has_comment && !is_comment(arg) {
             return None;
         }
         while is_comment(arg) {
@@ -449,11 +453,16 @@ fn commented_call(
             return None;
         }
         let quote = arg.start_byte() - offset;
-        let mut joined = window.to_owned();
-        // Keep byte offsets into the original source valid for raw and continuation checks.
-        joined.replace_range(open + 1..quote, &" ".repeat(quote - open - 1));
-        Some(CommentedCall {
-            window: joined,
+        let window = if has_comment {
+            let mut joined = window.to_owned();
+            // Keep byte offsets into the original source valid for raw and continuation checks.
+            joined.replace_range(open + 1..quote, &" ".repeat(quote - open - 1));
+            Cow::Owned(joined)
+        } else {
+            Cow::Borrowed(window)
+        };
+        Some(WrappedCall {
+            window,
             literal: quote + 1..arg.end_byte() - offset - 1,
             open_end: start + 1,
         })
@@ -478,7 +487,7 @@ pub fn scan_boundaries(path: &Path, text: &str, language: &str) -> Vec<Boundary>
         // Offset of this line within the original text, so a client call's continuation can be
         // checked past the end of the line the literal itself sits on.
         let line_offset = line.as_ptr() as usize - text.as_ptr() as usize;
-        let wrapped = commented_call(text, language, &syntax, line_offset, &lines[n..]);
+        let wrapped = wrapped_call(text, language, &syntax, line_offset, &lines[n..]);
         let mut handled_open_end = None;
 
         for (re, method_group, path_group, side) in &p.http {
@@ -877,6 +886,44 @@ mod tests {
     }
 
     // ── per-language providers ───────────────────────────────────────────────
+
+    #[test]
+    fn plain_wrapped_client_keeps_the_literal_and_opener_line() {
+        let src =
+            "fetch('/first'); axios.post(\r\n    '/Teams/É',\r\n    payload,\r\n); fetch('/last');";
+        let rows = scan(src, "javascript");
+        assert_eq!(
+            rows.iter()
+                .map(|b| (b.line, b.raw.as_str(), b.key.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (1, "/first", "/first"),
+                (1, "/Teams/É", "POST /teams/é"),
+                (4, "/last", "/last")
+            ]
+        );
+        assert_eq!(rows[1].method.as_deref(), Some("POST"));
+        assert_eq!(rows[1].side, Side::Consumes);
+    }
+
+    #[test]
+    fn plain_wrapped_routes_keep_the_path_and_method() {
+        for (language, src) in [
+            ("python", "@router.get(\n    '/Items',\n)\ndef items(): pass"),
+            ("rust", "fn routes() {\n    router.route(\n        \"/Items\",\n        get(items),\n    );\n}"),
+        ] {
+            let rows = scan(src, language);
+            assert_eq!(rows.len(), 1, "{language}");
+            assert_eq!(rows[0].line, if language == "rust" { 2 } else { 1 });
+            assert_eq!(rows[0].side, Side::Provides);
+            assert_eq!(rows[0].method.as_deref(), Some("GET"));
+            assert_eq!(rows[0].raw, "/Items");
+            assert_eq!(rows[0].key, "GET /items");
+        }
+
+        let src = "fn routes() {\n    router.route(\n        \"/Items\",\n\n\n        get(items),\n    );\n}";
+        assert!(scan(src, "rust").is_empty(), "method is outside the window");
+    }
 
     #[test]
     fn wrapped_fetch_skips_only_the_argument_comment() {
