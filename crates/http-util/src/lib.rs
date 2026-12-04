@@ -241,15 +241,33 @@ fn vet_resolved(
     Ok(addrs)
 }
 
+/// Reserved local, link-local, and well-known cloud metadata hostnames that can never be valid
+/// public web targets. Rejecting them syntactically fails fast before `getaddrinfo` on direct
+/// fetches and closes loopback/mDNS/metadata hostname bypasses without relying on DNS.
+fn is_reserved_local_hostname(host: &str) -> bool {
+    let normalized = host.trim_end_matches('.');
+    if normalized.is_empty() {
+        return true;
+    }
+    let lower = normalized.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "localhost" | "local" | "metadata.google.internal" | "instance-data"
+    ) || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+}
+
 /// Validate a URL for an outbound fetch of a **user-supplied** target without touching DNS:
-/// `http`/`https` only, a host must be present, and an IP-literal host (incl. forms like
+/// `http`/`https` only, a host must be present, an IP-literal host (incl. forms like
 /// `http://2130706433/`, which the URL parser normalises to `127.0.0.1`) must not be in a blocked
-/// range ([`ip_is_blocked`]). Returns a human-readable reason on refusal.
+/// range ([`ip_is_blocked`]), and reserved local/metadata hostnames (`localhost`, `*.localhost`,
+/// `local`, `*.local`, `metadata.google.internal`, `instance-data`) are refused syntactically.
+/// Returns a human-readable reason on refusal.
 ///
-/// Hostnames are deliberately NOT resolved here: resolving now and letting the client resolve again
-/// at connect time is a DNS-rebinding window. [`ssrf_guarded_client`]'s resolver vets the addresses
-/// it actually connects to. The shared [`http_client`] applies none of this (provider endpoints come
-/// from trusted config).
+/// All other hostnames are deliberately NOT resolved here: resolving now and letting the client
+/// resolve again at connect time is a DNS-rebinding window. [`ssrf_guarded_client`]'s resolver
+/// vets the addresses it actually connects to. The shared [`http_client`] applies none of this
+/// (provider endpoints come from trusted config).
 pub fn validate_public_url(url: &reqwest::Url) -> Result<(), String> {
     match url.scheme() {
         "http" | "https" => {}
@@ -262,6 +280,12 @@ pub fn validate_public_url(url: &reqwest::Url) -> Result<(), String> {
         .trim_end_matches(']')
         .parse::<std::net::IpAddr>()
     else {
+        if is_reserved_local_hostname(host) {
+            return Err(format!(
+                "'{host}' is a reserved local/metadata hostname; blocked to prevent SSRF into \
+                 loopback/link-local/metadata services"
+            ));
+        }
         return Ok(()); // a hostname — vetted at connect time by the guarded resolver
     };
     if ip_is_blocked(ip) {
@@ -508,6 +532,47 @@ mod tests {
             assert!(
                 validate_public_url_str(ok).is_ok(),
                 "should be allowed: {ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_public_url_rejects_reserved_local_and_metadata_hostnames() {
+        for blocked in [
+            "http://localhost/",
+            "http://LOCALHOST:7620/",
+            "http://localhost./",
+            "http://localhost../",
+            "http://sub.localhost/",
+            "http://a.b.localhost./",
+            "http://local/",
+            "http://local./",
+            "http://printer.local/",
+            "http://PRINTER.LOCAL./",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://METADATA.GOOGLE.INTERNAL./",
+            "http://instance-data/latest/meta-data/",
+            "http://INSTANCE-DATA./",
+            "http://./",
+        ] {
+            assert!(
+                validate_public_url_str(blocked).is_err(),
+                "reserved local/metadata host should be blocked without DNS: {blocked}"
+            );
+        }
+        // Lookalike public hostnames that merely contain those labels as non-terminal parts
+        // must still pass the syntactic check.
+        for ok in [
+            "https://localhost.example.com/",
+            "https://mylocalhost.com/",
+            "https://local.example.com/",
+            "https://notlocal.com/",
+            "https://instance-data.example.com/",
+            "https://metadata.google.internal.example.com/",
+        ] {
+            assert!(
+                validate_public_url_str(ok).is_ok(),
+                "public lookalike host should be allowed: {ok}"
             );
         }
     }
@@ -869,6 +934,49 @@ mod tests {
             listener.accept().map(|_| ()).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock,
         );
+    }
+
+    #[tokio::test]
+    async fn guarded_client_refuses_redirect_to_localhost_and_local_without_dns() {
+        let targets: &[(&str, &str)] = &[
+            ("localhost", "localhost"),
+            ("subdomain localhost", "sub.localhost"),
+            ("trailing-dot localhost", "LOCALHOST."),
+            ("mDNS local", "printer.local"),
+            ("GCP metadata alias", "metadata.google.internal"),
+            ("AWS metadata alias", "instance-data"),
+        ];
+        for (label, host) in targets {
+            let (listener, port, server) = redirect_once(|port| format!("http://{host}:{port}/"));
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let client =
+                ssrf_guarded_client_with_lookup(5, stub_lookup(vec![vec![]], calls.clone()));
+            let url = format!("http://127.0.0.1:{port}/start");
+            let err = send_with_retry(|| client.get(&url), 3).await.unwrap_err();
+            assert!(
+                server.join().unwrap().starts_with("GET /start "),
+                "{label}: first hop should hit stub server"
+            );
+            assert!(
+                is_ssrf_block(&err),
+                "{label}: expected an SSRF refusal, got: {err:?}"
+            );
+            assert!(
+                is_ssrf_refusal(&err),
+                "{label}: public SSRF check must agree"
+            );
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{label}: reserved local/metadata hop must be refused before DNS lookup"
+            );
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(
+                listener.accept().map(|_| ()).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "{label}: guarded client must never connect to refused redirect hop"
+            );
+        }
     }
 
     /// The [`SsrfBlocked`] reason inside `err`, not reqwest's own text. The client error's
