@@ -159,13 +159,13 @@ async fn fetch_web_with(
         }
         Some(raw) => {
             // Opt-in: every URL in the redirect chain is checked and its host resolved and
-            // vetted locally before the proxy sees it; the proxy then resolves it again.
+            // vetted locally, and the proxy is only asked to CONNECT to that vetted IP.
             let (proxy, display) =
                 indexa_http_util::validate_proxy_url(raw).map_err(|e| anyhow::anyhow!(e))?;
-            let client = indexa_http_util::ssrf_url_checked_proxy_client(timeout, &proxy)
-                .map_err(|e| anyhow::anyhow!(e))?;
+            let pinned =
+                indexa_http_util::pinned_proxy(timeout, &proxy).map_err(|e| anyhow::anyhow!(e))?;
             eprintln!("{}", proxied_fetch_warning(&display));
-            indexa_http_util::proxied_get_vetted(&client, url, UA, retries, lookup)
+            indexa_http_util::proxied_get_vetted(&pinned, url, UA, retries, lookup)
                 .await
                 .map_err(|e| {
                     let text = e.to_string();
@@ -224,9 +224,9 @@ fn web_fetch_failed(connect_failed: bool, env: impl Fn(&str) -> Option<String>) 
 /// credential-free `scheme://host:port` from `validate_proxy_url`.
 fn proxied_fetch_warning(display: &str) -> String {
     format!(
-        "warning: fetching via configured [sources] proxy_url ({display}); each target is \
-         resolved and checked locally first, but the proxy resolves it again and connects, so \
-         address pinning is inactive. Ensure the proxy blocks non-public destination IPs."
+        "note: fetching via configured [sources] proxy_url ({display}); each target is \
+         resolved and checked locally first, and the proxy is asked to CONNECT to that checked \
+         IP only (address pinned; the host name is never sent to the proxy)."
     )
 }
 
@@ -386,7 +386,7 @@ mod tests {
         let warning = proxied_fetch_warning(&display);
         assert!(
             warning.contains("http://proxy.corp.example:3128")
-                && warning.contains("pinning is inactive")
+                && warning.contains("address pinned")
                 && warning.contains("checked locally"),
             "{warning}"
         );
@@ -412,12 +412,19 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-            let mut request_line = String::new();
-            reader.read_line(&mut request_line).unwrap();
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap() > 2 {
-                line.clear();
-            }
+            let mut read_head = || {
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                first
+            };
+            // A CONNECT proxy: accept the tunnel, then act as the origin inside it.
+            let connect_line = read_head();
+            write!(&stream, "HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
+            let request_line = read_head();
             let body = "<html><body><h1>Guide</h1><p>via proxy</p></body></html>";
             write!(
                 &stream,
@@ -426,7 +433,7 @@ mod tests {
                 body.len()
             )
             .unwrap();
-            request_line
+            (connect_line, request_line)
         });
         let cfg = SourcesConfig {
             enabled: true,
@@ -434,8 +441,9 @@ mod tests {
             max_retries: 0,
             proxy_url: Some(format!("http://127.0.0.1:{port}")),
         };
-        // docs.example.com "resolves" (stub lookup) to a public address that is never contacted:
-        // the page can only come back if the request went to the stub proxy.
+        // docs.example.com "resolves" (stub lookup) to a public address that is never contacted
+        // directly: the page can only come back through the stub proxy, which is asked to
+        // CONNECT to that pinned IP, never the name.
         let md = fetch_web_with(
             "http://docs.example.com/guide",
             &cfg,
@@ -446,7 +454,10 @@ mod tests {
         assert!(md.contains("Guide") && md.contains("via proxy"), "{md}");
         assert_eq!(
             server.join().unwrap(),
-            "GET http://docs.example.com/guide HTTP/1.1\r\n"
+            (
+                "CONNECT 93.184.216.34:80 HTTP/1.1\r\n".to_owned(),
+                "GET /guide HTTP/1.1\r\n".to_owned()
+            )
         );
     }
 

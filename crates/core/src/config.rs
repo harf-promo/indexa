@@ -1035,10 +1035,11 @@ pub fn load(path: &Path) -> Result<Config> {
     Ok(cfg)
 }
 
-/// A config parse error that never quotes the file. The TOML parser's own `Display` prints the
-/// offending source line, which can hold an API key or a credentialed `proxy_url`, and the CLI
-/// and `GET /api/config` both print the error chain. This keeps the parser's one-line message
-/// (which names the problem, not the value) and the line and column.
+/// A config parse error that never quotes the file. The TOML parser's `Display` prints the
+/// offending source line, and its message can embed the offending value (serde formats a
+/// wrong-typed string with `Debug`, escapes included); either can hold an API key or a
+/// credentialed `proxy_url`, and the CLI and `GET /api/config` both print the error chain. So
+/// this reports only the path, the line and column, and a fixed diagnostic: no parser text.
 fn toml_error_without_source(path: &Path, text: &str, err: &toml::de::Error) -> anyhow::Error {
     let at = err
         .span()
@@ -1050,33 +1051,10 @@ fn toml_error_without_source(path: &Path, text: &str, err: &toml::de::Error) -> 
         })
         .unwrap_or_default();
     anyhow::anyhow!(
-        "parsing config: {}{at}: {}",
-        path.display(),
-        redact_quoted_values(err.message().trim())
+        "parsing config: {}{at}: invalid TOML, or a value of the wrong type or an unknown \
+         option for that setting (the value is not shown because it may be a credential)",
+        path.display()
     )
-}
-
-/// serde/toml messages quote the offending value (`invalid type: string "user:pass@…"`,
-/// ``unknown variant `x` ``). Replace every quoted span so a config value can never reach the
-/// CLI or `GET /api/config`; the line/column still locate it. An unclosed quote redacts the rest.
-fn redact_quoted_values(message: &str) -> String {
-    let mut out = String::with_capacity(message.len());
-    let mut chars = message.chars();
-    while let Some(c) = chars.next() {
-        if matches!(c, '"' | '`' | '\'') {
-            out.push(c);
-            out.push('…');
-            for inner in chars.by_ref() {
-                if inner == c {
-                    out.push(c);
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 impl Config {
@@ -1589,6 +1567,9 @@ mod tests {
             "[sources]\nproxy_url = [\"http://svc_user:TopSecret123@proxy.corp.example\"]\n",
             "[api_keys]\nopenai = sk-TopSecret123\n",
             "[sources]\ntimeout_secs = \"svc_user:TopSecret123\"\n",
+            // Escaped quotes around the secret must not end any redaction early.
+            "[sources]\ntimeout_secs = \"a\\\"TopSecret123\\\" svc_user\"\n",
+            "[sources]\ntimeout_secs = 'it`s \"svc_user:TopSecret123'\n",
         ] {
             std::fs::write(&path, bad).unwrap();
             let err = load(&path).unwrap_err();

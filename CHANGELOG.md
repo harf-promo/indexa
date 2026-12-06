@@ -15,18 +15,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   redirect chain is still checked before the proxy sees it (blocked IP literals,
   `localhost`/`.local`/metadata names, the usual redirect cap), and each target hostname is
   resolved locally and refused if it points at a private, loopback, link-local or metadata
-  address; a name that does not resolve locally fails the fetch. The proxy resolves the name again,
-  so DNS rebinding at the proxy is the proxy's job: use it only with a proxy that blocks those
-  addresses. A proxy URL the HTTP client would not use is refused, so a fetch never falls back to
-  a direct connection. Each proxied fetch warns on stderr, `indexa doctor` warns while it is set,
+  address; a name that does not resolve locally fails the fetch. The connection is pinned to the
+  checked address: the proxy gets `CONNECT <checked-ip>:<port>`, never the host name, so DNS
+  rebinding at the proxy cannot reach another address; Indexa runs HTTP (and TLS, checked against
+  the URL's host name) inside the tunnel. The proxy must allow `CONNECT`, including to port 80 for
+  `http://` pages. A proxy URL the HTTP client would not use is refused, so a fetch never falls
+  back to a direct connection. Each proxied fetch notes it on stderr, `indexa doctor` warns while it is set,
   the value is never printed with its credentials, and a config holding it is kept at `0600`.
   See docs/config.md.
 
 ### Changed
 
 - **Config parse errors no longer quote the file.** `indexa` and the web UI's `GET /api/config`
-  now report a malformed `config.toml` by path, line and column only, with quoted values
-  redacted, so a stored key or proxy password can never appear in the error.
+  now report a malformed `config.toml` by path, line and column only, with a fixed message and
+  none of the parser's text, so a stored key or proxy password can never appear in the error.
 
 ### Fixed
 

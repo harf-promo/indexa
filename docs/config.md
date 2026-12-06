@@ -527,29 +527,34 @@ only be set in `config.toml`: no environment variable turns it on, so a forgotte
 `HTTP_PROXY` can never switch the guard off. One proxy carries every request and every redirect
 hop, and `NO_PROXY` is ignored. The value must be a plain `scheme://[user:pass@]host:port`
 address that the HTTP client itself accepts as a proxy (any path is dropped); anything else is
-refused rather than silently ignored, and the client can only connect to the proxy's own host, so
-no request can fall back to a direct connection. `socks5://` and other schemes are refused.
+refused rather than silently ignored, and the only connection Indexa opens is to the proxy, so no
+request can fall back to a direct connection. `socks5://` and other schemes are refused.
 
-> **Security warning — `proxy_url` hands part of the SSRF check to the proxy.** With it set,
-> Indexa still checks every URL in the redirect chain before the proxy sees it: non-`http(s)`
-> schemes, blocked IP literals (`127.0.0.1`, `169.254.169.254`, RFC 1918, alternate notations),
-> `localhost` / `.local` / cloud-metadata names and the usual redirect cap are refused, and each
-> target hostname is **resolved locally and refused if any address is private, loopback,
-> link-local or metadata**. That local lookup needs working DNS on this machine: if a target does
-> not resolve locally, the fetch fails (fail closed). **But the proxy resolves the name again and
-> connects**, so Indexa cannot pin the address it checked: a name that answers differently to the
-> proxy (DNS rebinding) reaches whatever the proxy allows, and the response is cached into the
-> Context Pack. Use `proxy_url` only with an egress proxy that blocks private, loopback,
-> link-local and metadata destination addresses; never point it at a local debugging proxy or
-> SSH tunnel.
+**How a proxied fetch connects.** Indexa checks every URL in the redirect chain before the proxy
+sees it: non-`http(s)` schemes, blocked IP literals (`127.0.0.1`, `169.254.169.254`, RFC 1918,
+alternate notations), `localhost` / `.local` / cloud-metadata names and the usual redirect cap are
+refused, and each target hostname is **resolved locally and refused if any address is private,
+loopback, link-local or metadata**. The connection is then **pinned to the checked address**: the
+proxy receives `CONNECT <checked-ip>:<port>` and never the host name, so it cannot resolve the
+name again (DNS rebinding) and reach somewhere else. Indexa speaks HTTP inside that tunnel itself;
+for `https://` targets it runs TLS to the target and checks the certificate against the host name
+from the URL. Retries reuse the same checked addresses, and the local lookup counts against
+`timeout_secs`.
+
+- The proxy must allow `CONNECT`, **including to port 80** for plain `http://` pages: a proxy that
+  refuses the tunnel fails the fetch with its status code (for example `HTTP 403`).
+- The local lookup needs working DNS on this machine: a target that does not resolve locally fails
+  the fetch (fail closed).
+- Never point `proxy_url` at a local debugging proxy or SSH tunnel you do not control: whatever the
+  proxy is, the fetched page is cached into the Context Pack.
 >
-> Proxy credentials are sent to the proxy on every request, including redirect hops to other
-> hosts. Prefer an `https://` proxy when the URL carries credentials, since an `http://` proxy
-> receives them in clear text. A `config.toml` holding a `proxy_url` is treated like one holding
+> Proxy credentials are sent to the proxy on every tunnel request, including redirect hops to
+> other hosts (never inside the tunnel to the target). Prefer an `https://` proxy when the URL
+> carries credentials, since an `http://` proxy receives them in clear text. A `config.toml` holding a `proxy_url` is treated like one holding
 > API keys: Indexa tightens it to `0600` on load and `indexa doctor` warns if it is readable by
 > others.
 >
-> Every proxied fetch prints a warning to stderr, and `indexa doctor` shows a warning while it is
+> Every proxied fetch prints a note to stderr, and `indexa doctor` shows a warning while it is
 > set. Both show only `scheme://host:port`: the value is never printed with its credentials, it
 > is not part of the web UI's `GET /api/config` response, and config parse errors name only the
 > line and column, never the file's text.

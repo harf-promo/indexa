@@ -665,16 +665,16 @@ fn apply_ollama_env_vars(vars: &[(&str, &str)]) {
     }
 }
 
-/// Warn when `[sources] proxy_url` is set: web-page fetches then let the proxy resolve target
-/// hostnames, so the local SSRF DNS pinning is off. Only the credential-free
+/// Note when `[sources] proxy_url` is set: web-page fetches then tunnel through the proxy (pinned
+/// to the locally vetted IP), which must allow `CONNECT`. Only the credential-free
 /// `scheme://host:port` is shown; an invalid value says so without echoing it.
 fn sources_proxy_line(sources: &indexa_core::config::SourcesConfig) -> Option<String> {
     let raw = sources.proxy_url.as_deref()?;
     Some(match indexa_http_util::validate_proxy_url(raw) {
         Ok((_, display)) => format!(
-            "  ⚠️   sources.proxy_url = {display}: pack add-url web fetches go through this proxy, \
-             which resolves target hostnames, so local SSRF DNS pinning is inactive. Use it only \
-             with a proxy that blocks private, loopback and metadata addresses."
+            "  ⚠️   sources.proxy_url = {display}: pack add-url web fetches tunnel through this \
+             proxy with CONNECT to the locally checked IP (address pinned). The proxy must allow \
+             CONNECT, including to port 80 for http:// pages."
         ),
         Err(e) => format!("  ⚠️   {e}; pack add-url web fetches will fail until it is fixed"),
     })
