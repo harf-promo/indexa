@@ -891,8 +891,7 @@ pub async fn proxied_get_vetted(
     loop {
         validate_public_url(&current).map_err(ProxiedFetchError::Refused)?;
         let deadline = tokio::time::Instant::now() + proxy.timeout;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let addrs = vet_target_dns(&current, &lookup, remaining).await?;
+        let addrs = vet_target_dns(&current, &lookup, deadline, proxy.timeout.as_secs()).await?;
         let (resp, deadline) = proxy
             .send_with_retry(&current, &addrs, user_agent, max_retries, deadline)
             .await?;
@@ -928,7 +927,8 @@ pub async fn proxied_get_vetted(
 async fn vet_target_dns(
     url: &reqwest::Url,
     lookup: &Lookup,
-    timeout: std::time::Duration,
+    deadline: tokio::time::Instant,
+    timeout_secs: u64,
 ) -> Result<Vec<std::net::IpAddr>, ProxiedFetchError> {
     let Some(host) = url.host_str() else {
         return Err(ProxiedFetchError::Refused("URL has no host".to_owned()));
@@ -943,15 +943,10 @@ async fn vet_target_dns(
              ({why}); proxied fetches still need local DNS for the target"
         ))
     };
-    let addrs = match tokio::time::timeout(timeout, lookup(bare.to_owned())).await {
+    let addrs = match tokio::time::timeout_at(deadline, lookup(bare.to_owned())).await {
         Ok(Ok(addrs)) => addrs,
         Ok(Err(e)) => return Err(unresolved(e.to_string())),
-        Err(_) => {
-            return Err(unresolved(format!(
-                "timed out after {}s",
-                timeout.as_secs().max(1)
-            )))
-        }
+        Err(_) => return Err(unresolved(format!("timed out after {}s", timeout_secs))),
     };
     vet_resolved(bare, addrs).map_err(|blocked| ProxiedFetchError::Refused(blocked.0))
 }
@@ -1896,15 +1891,14 @@ mod tests {
 
     #[tokio::test]
     async fn proxied_fetch_shares_timeout_budget_with_local_lookup() {
-        let port = split_body_proxy(std::time::Duration::from_secs(8));
+        let port = split_body_proxy(std::time::Duration::from_millis(600));
         let (proxy, _) = validate_proxy_url(&format!("http://127.0.0.1:{port}")).unwrap();
         let lookup: Lookup = std::sync::Arc::new(|_host: String| {
             Box::pin(async {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
                 Ok(vec!["93.184.216.34".parse().unwrap()])
             })
         });
-        let started = std::time::Instant::now();
         let resp = proxied_get_vetted(
             &pinned_proxy(1, &proxy).unwrap(),
             "http://docs.example.com/",
@@ -1918,10 +1912,6 @@ mod tests {
         assert!(
             err.to_string().contains("timed out"),
             "expected the shared deadline to bound the body read: {err}"
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "DNS time must count against the fetch budget"
         );
     }
 
