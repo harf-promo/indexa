@@ -158,7 +158,7 @@ pub(crate) async fn cmd_doctor(
     // basis, so this mostly confirms that succeeded; it only warns when the file is STILL loose
     // (e.g. the tighten itself failed — read-only mount, ownership mismatch).
     #[cfg(unix)]
-    if let Some(line) = config_permission_line(&config_path, cfg.api_keys.has_any()) {
+    if let Some(line) = config_permission_line(&config_path, cfg.holds_credentials()) {
         println!("{line}");
     }
     if let Some(line) = sources_proxy_line(&cfg.sources) {
@@ -580,13 +580,13 @@ fn config_permission_line(config_path: &std::path::Path, has_keys: bool) -> Opti
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
                 format!(
-                    "  ⚠️   {} is mode {mode:o} (group/other-readable) with API keys stored — \
+                    "  ⚠️   {} is mode {mode:o} (group/other-readable) with credentials stored (API keys or a proxy URL) — \
                      run: chmod 600 {}",
                     config_path.display(),
                     config_path.display()
                 )
             } else {
-                "  ✅  permissions 0600 (API keys protected)".to_owned()
+                "  ✅  permissions 0600 (stored credentials protected)".to_owned()
             }
         }
         Err(e) => format!("  ⚠️   could not check config file permissions: {e:#}"),
@@ -699,8 +699,16 @@ mod tests {
         );
         sources.proxy_url = Some("socks5://svc_user:TopSecret123@proxy:1080".into());
         let line = sources_proxy_line(&sources).unwrap();
-        assert!(line.contains("not supported"), "{line}");
-        assert!(!line.contains("TopSecret123"), "{line}");
+        assert!(
+            line.contains("must start with http:// or https://"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("TopSecret123")
+                && !line.contains("svc_user")
+                && !line.contains("socks5"),
+            "{line}"
+        );
     }
 
     #[test]

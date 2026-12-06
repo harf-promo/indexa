@@ -1012,10 +1012,10 @@ pub fn load(path: &Path) -> Result<Config> {
         .with_context(|| format!("reading config: {}", path.display()))?;
 
     let cfg: Config =
-        toml::from_str(&text).with_context(|| format!("parsing config: {}", path.display()))?;
+        toml::from_str(&text).map_err(|e| toml_error_without_source(path, &text, &e))?;
 
     #[cfg(unix)]
-    if let Err(e) = tighten_key_file_perms(path, cfg.api_keys.has_any()) {
+    if let Err(e) = tighten_key_file_perms(path, cfg.holds_credentials()) {
         // Still fail-open — a permissions error must never block startup — but no longer
         // SILENT. Before this, a `let _ =` discarded the error, so a chmod that failed
         // (read-only filesystem, a file owned by another user, a restrictive mount) left a
@@ -1026,12 +1026,71 @@ pub fn load(path: &Path) -> Result<Config> {
         tracing::warn!(
             path = %path.display(),
             error = %e,
-            "config file contains API keys but could not be tightened to 0600 — it stays \
-             readable beyond its owner; run `indexa doctor` for the current mode"
+            "config file contains credentials (API keys or a proxy URL) but could not be \
+             tightened to 0600 — it stays readable beyond its owner; run `indexa doctor` for the \
+             current mode"
         );
     }
 
     Ok(cfg)
+}
+
+/// A config parse error that never quotes the file. The TOML parser's own `Display` prints the
+/// offending source line, which can hold an API key or a credentialed `proxy_url`, and the CLI
+/// and `GET /api/config` both print the error chain. This keeps the parser's one-line message
+/// (which names the problem, not the value) and the line and column.
+fn toml_error_without_source(path: &Path, text: &str, err: &toml::de::Error) -> anyhow::Error {
+    let at = err
+        .span()
+        .map(|span| {
+            let before = &text[..span.start.min(text.len())];
+            let line = before.matches('\n').count() + 1;
+            let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+            format!(" at line {line}, column {col}")
+        })
+        .unwrap_or_default();
+    anyhow::anyhow!(
+        "parsing config: {}{at}: {}",
+        path.display(),
+        redact_quoted_values(err.message().trim())
+    )
+}
+
+/// serde/toml messages quote the offending value (`invalid type: string "user:pass@…"`,
+/// ``unknown variant `x` ``). Replace every quoted span so a config value can never reach the
+/// CLI or `GET /api/config`; the line/column still locate it. An unclosed quote redacts the rest.
+fn redact_quoted_values(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut chars = message.chars();
+    while let Some(c) = chars.next() {
+        if matches!(c, '"' | '`' | '\'') {
+            out.push(c);
+            out.push('…');
+            for inner in chars.by_ref() {
+                if inner == c {
+                    out.push(c);
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+impl Config {
+    /// Does this config hold anything that must stay readable only by its owner: a stored API
+    /// key, or any `[sources] proxy_url` (it may carry `user:pass@`, and a malformed value is
+    /// not reliably parseable, so any non-empty value counts)?
+    pub fn holds_credentials(&self) -> bool {
+        self.api_keys.has_any()
+            || self
+                .sources
+                .proxy_url
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+    }
 }
 
 /// Re-tighten a config file that holds API keys to `0600`, returning whether a change was
@@ -1483,6 +1542,67 @@ mod tests {
         );
         let debug = format!("{:?}", parsed.sources);
         assert!(!debug.contains("TopSecret123") && !debug.contains("svc_user"));
+    }
+
+    #[test]
+    fn any_proxy_url_counts_as_a_credential_for_file_permissions() {
+        assert!(!Config::default().holds_credentials());
+        let mut cfg = Config::default();
+        // Even a malformed value (no scheme, so no parseable userinfo) counts.
+        cfg.sources.proxy_url = Some("svc_user:TopSecret123@proxy.corp.example:3128".to_owned());
+        assert!(cfg.holds_credentials());
+        cfg.sources.proxy_url = Some("  ".to_owned());
+        assert!(!cfg.holds_credentials());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_tightens_a_loose_config_holding_only_a_proxy_url() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("indexa-cfg-proxy-perm-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            "[sources]\nproxy_url = \"http://svc_user:TopSecret123@proxy.corp.example:3128\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        load(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "proxy-only config re-tightened, got {mode:o}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_parse_errors_never_quote_the_file() {
+        let dir = std::env::temp_dir().join(format!("indexa-cfg-parse-err-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for bad in [
+            // An unterminated string on a credentialed proxy entry.
+            "[sources]\nproxy_url = \"http://svc_user:TopSecret123@proxy.corp.example:3128\n",
+            // A value of the wrong type.
+            "[sources]\nproxy_url = [\"http://svc_user:TopSecret123@proxy.corp.example\"]\n",
+            "[api_keys]\nopenai = sk-TopSecret123\n",
+            "[sources]\ntimeout_secs = \"svc_user:TopSecret123\"\n",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            let err = load(&path).unwrap_err();
+            let text = format!("{err:#} | {err:?}");
+            assert!(
+                !text.contains("TopSecret123") && !text.contains("svc_user"),
+                "{bad:?}: {text}"
+            );
+            assert!(
+                text.contains("parsing config:") && text.contains("line 2"),
+                "{text}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

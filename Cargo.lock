@@ -2249,6 +2249,8 @@ dependencies = [
 name = "indexa-http-util"
 version = "0.81.0"
 dependencies = [
+ "http",
+ "hyper-util",
  "reqwest",
  "tokio",
 ]

@@ -13,3 +13,8 @@ tokio = { workspace = true }
 # renamed the feature from "rustls-tls" to "rustls" (features consolidated; TLS backend
 # now uses aws-lc-rs + rustls-platform-verifier instead of the 0.12 webpki-roots/ring combo).
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+# The proxy parser reqwest itself uses (hyper-util's Matcher over an http::Uri). validate_proxy_url
+# runs it so a proxy URL reqwest would silently drop (then connect directly) is refused instead.
+# Both are already in the tree through reqwest; no new crates.
+hyper-util = { version = "0.1.20", default-features = false, features = ["client-proxy"] }
+http = "1"

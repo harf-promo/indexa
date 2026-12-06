@@ -11,11 +11,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`pack add-url` can fetch web pages through an explicit proxy (opt-in).** Set
   `[sources] proxy_url = "http://host:port"` in `config.toml` to route web-page fetches through
-  that proxy; it is off by default and no environment variable turns it on. The redirect checks
-  (blocked IP literals, `localhost`/`.local`/metadata names, the usual redirect cap) still run before the proxy
-  sees a request, but the proxy resolves hostnames, so use it only with a proxy that blocks
-  private and metadata addresses. Each proxied fetch warns on stderr, `indexa doctor` warns while
-  it is set, and the value is never printed with its credentials. See docs/config.md.
+  that proxy; it is off by default and no environment variable turns it on. Every URL in the
+  redirect chain is still checked before the proxy sees it (blocked IP literals,
+  `localhost`/`.local`/metadata names, the usual redirect cap), and each target hostname is
+  resolved locally and refused if it points at a private, loopback, link-local or metadata
+  address; a name that does not resolve locally fails the fetch. The proxy resolves the name again,
+  so DNS rebinding at the proxy is the proxy's job: use it only with a proxy that blocks those
+  addresses. A proxy URL the HTTP client would not use is refused, so a fetch never falls back to
+  a direct connection. Each proxied fetch warns on stderr, `indexa doctor` warns while it is set,
+  the value is never printed with its credentials, and a config holding it is kept at `0600`.
+  See docs/config.md.
+
+### Changed
+
+- **Config parse errors no longer quote the file.** `indexa` and the web UI's `GET /api/config`
+  now report a malformed `config.toml` by path, line and column only, with quoted values
+  redacted, so a stored key or proxy password can never appear in the error.
 
 ### Fixed
 

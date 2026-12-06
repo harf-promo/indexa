@@ -130,6 +130,15 @@ async fn fetch_github(gh: &GhRef, timeout: u64, retries: u32) -> Result<String> 
 
 /// Fetch an arbitrary web page and convert it to Markdown (best-effort).
 async fn fetch_web(url: &str, cfg: &SourcesConfig) -> Result<String> {
+    fetch_web_with(url, cfg, indexa_http_util::system_target_lookup()).await
+}
+
+/// [`fetch_web`] with the lookup the proxied path vets targets with (a stub in tests).
+async fn fetch_web_with(
+    url: &str,
+    cfg: &SourcesConfig,
+    lookup: indexa_http_util::TargetLookup,
+) -> Result<String> {
     // SSRF guard (C11): refuse non-http(s) or a host resolving to a private/loopback/link-local
     // address, and — via the guarded client — any redirect hop to such a host (an external page can
     // otherwise 3xx to 169.254.169.254 / localhost:7620 and pull that into the pack).
@@ -137,7 +146,7 @@ async fn fetch_web(url: &str, cfg: &SourcesConfig) -> Result<String> {
     let (timeout, retries) = (cfg.timeout_secs, cfg.max_retries);
     let resp = match cfg.proxy_url.as_deref() {
         None => {
-            let client = indexa_http_util::ssrf_guarded_client(timeout);
+            let client = indexa_http_util::ssrf_guarded_client_with_lookup(timeout, lookup);
             indexa_http_util::send_with_retry(|| client.get(url).header("User-Agent", UA), retries)
                 .await
                 .map_err(|e| {
@@ -149,17 +158,17 @@ async fn fetch_web(url: &str, cfg: &SourcesConfig) -> Result<String> {
                 })?
         }
         Some(raw) => {
-            // Opt-in: the proxy resolves the target, so the local DNS pinning is off. The
-            // redirect policy still refuses blocked literals, local names and extra hops.
+            // Opt-in: every URL in the redirect chain is checked and its host resolved and
+            // vetted locally before the proxy sees it; the proxy then resolves it again.
             let (proxy, display) =
                 indexa_http_util::validate_proxy_url(raw).map_err(|e| anyhow::anyhow!(e))?;
             let client = indexa_http_util::ssrf_url_checked_proxy_client(timeout, &proxy)
                 .map_err(|e| anyhow::anyhow!(e))?;
             eprintln!("{}", proxied_fetch_warning(&display));
-            indexa_http_util::send_with_retry(|| client.get(url).header("User-Agent", UA), retries)
+            indexa_http_util::proxied_get_vetted(&client, url, UA, retries, lookup)
                 .await
                 .map_err(|e| {
-                    let text = format!("{e:#}");
+                    let text = e.to_string();
                     anyhow::anyhow!(scrub_userinfo(&text, proxy.username(), proxy.password()))
                         .context(format!(
                             "web fetch through [sources] proxy_url ({display}) failed"
@@ -215,20 +224,24 @@ fn web_fetch_failed(connect_failed: bool, env: impl Fn(&str) -> Option<String>) 
 /// credential-free `scheme://host:port` from `validate_proxy_url`.
 fn proxied_fetch_warning(display: &str) -> String {
     format!(
-        "warning: fetching via configured [sources] proxy_url ({display}); target DNS resolves at \
-         the proxy, so local private/loopback/metadata IP pinning is inactive. Ensure the proxy \
-         blocks non-public destination IPs."
+        "warning: fetching via configured [sources] proxy_url ({display}); each target is \
+         resolved and checked locally first, but the proxy resolves it again and connects, so \
+         address pinning is inactive. Ensure the proxy blocks non-public destination IPs."
     )
 }
 
-/// Defence in depth: remove the proxy's username and password from an error text, in case a
-/// lower layer ever echoes the proxy URL.
+/// Defence in depth: remove the proxy's userinfo from an error text, in case a lower layer ever
+/// echoes the proxy URL. The password is replaced wherever it appears; the username only in its
+/// `user@` / `user:` userinfo forms, so a username that is also an ordinary word elsewhere in the
+/// text stays readable.
 fn scrub_userinfo(text: &str, username: &str, password: Option<&str>) -> String {
     let mut out = text.to_owned();
-    for secret in [password.unwrap_or(""), username] {
-        if !secret.is_empty() {
-            out = out.replace(secret, "***");
-        }
+    if let Some(pass) = password.filter(|p| !p.is_empty()) {
+        out = out.replace(pass, "***");
+    }
+    if !username.is_empty() {
+        out = out.replace(&format!("{username}:***@"), "***@");
+        out = out.replace(&format!("{username}@"), "***@");
     }
     out
 }
@@ -373,7 +386,8 @@ mod tests {
         let warning = proxied_fetch_warning(&display);
         assert!(
             warning.contains("http://proxy.corp.example:3128")
-                && warning.contains("pinning is inactive"),
+                && warning.contains("pinning is inactive")
+                && warning.contains("checked locally"),
             "{warning}"
         );
         for secret in ["svc_user", "TopSecret123", "tok=xyz"] {
@@ -420,11 +434,15 @@ mod tests {
             max_retries: 0,
             proxy_url: Some(format!("http://127.0.0.1:{port}")),
         };
-        // docs.example.com is a reserved name that resolves nowhere useful: the page can only
-        // come back if the request went to the stub proxy.
-        let md = fetch_web("http://docs.example.com/guide", &cfg)
-            .await
-            .unwrap();
+        // docs.example.com "resolves" (stub lookup) to a public address that is never contacted:
+        // the page can only come back if the request went to the stub proxy.
+        let md = fetch_web_with(
+            "http://docs.example.com/guide",
+            &cfg,
+            lookup_to("93.184.216.34"),
+        )
+        .await
+        .unwrap();
         assert!(md.contains("Guide") && md.contains("via proxy"), "{md}");
         assert_eq!(
             server.join().unwrap(),
@@ -444,10 +462,83 @@ mod tests {
             .await
             .unwrap_err();
         let text = format!("{err:#}");
-        assert!(text.contains("not supported"), "{text}");
+        assert!(
+            text.contains("must start with http:// or https://"),
+            "{text}"
+        );
         assert!(
             !text.contains("TopSecret123") && !text.contains("svc_user"),
             "{text}"
+        );
+    }
+
+    /// A target lookup that answers every host with `ip`.
+    fn lookup_to(ip: &'static str) -> indexa_http_util::TargetLookup {
+        std::sync::Arc::new(move |_host: String| {
+            let ip: std::net::IpAddr = ip.parse().unwrap();
+            Box::pin(async move { Ok(vec![ip]) })
+        })
+    }
+
+    #[tokio::test]
+    async fn proxied_web_fetch_refuses_a_target_that_resolves_to_a_private_address() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = SourcesConfig {
+            enabled: true,
+            timeout_secs: 5,
+            max_retries: 2,
+            proxy_url: Some(format!(
+                "http://svc_user:TopSecret123@127.0.0.1:{}",
+                proxy.local_addr().unwrap().port()
+            )),
+        };
+        for ip in ["10.0.0.5", "127.0.0.1", "169.254.169.254"] {
+            let err = fetch_web_with("http://docs.example.com/guide", &cfg, lookup_to(ip))
+                .await
+                .unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains("refused by the SSRF guard"), "{ip}: {text}");
+            assert!(
+                !text.contains("TopSecret123") && !text.contains("svc_user"),
+                "{text}"
+            );
+        }
+        proxy.set_nonblocking(true).unwrap();
+        assert_eq!(
+            proxy.accept().map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "a refused target never reaches the proxy"
+        );
+    }
+
+    #[tokio::test]
+    async fn web_fetch_without_proxy_url_never_uses_a_proxy() {
+        // Default off: with `proxy_url` unset the fetch resolves the target itself through the
+        // guarded resolver (which refuses this private answer), so nothing reaches any proxy.
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = SourcesConfig {
+            enabled: true,
+            timeout_secs: 5,
+            max_retries: 0,
+            proxy_url: None,
+        };
+        assert!(
+            SourcesConfig::default().proxy_url.is_none(),
+            "off by default"
+        );
+        let err = fetch_web_with("http://docs.example.com/guide", &cfg, lookup_to("10.0.0.5"))
+            .await
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("resolves to a non-public address (10.0.0.5)"),
+            "the direct guarded resolver refused it: {text}"
+        );
+        proxy.set_nonblocking(true).unwrap();
+        assert_eq!(
+            proxy.accept().map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "nothing reached a proxy"
         );
     }
 
