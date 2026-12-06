@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`pack add-url` can fetch web pages through an explicit proxy (opt-in).** Set
+  `[sources] proxy_url = "http://host:port"` in `config.toml` to route web-page fetches through
+  that proxy; it is off by default and no environment variable turns it on. The redirect checks
+  (blocked IP literals, `localhost`/`.local`/metadata names, the usual redirect cap) still run before the proxy
+  sees a request, but the proxy resolves hostnames, so use it only with a proxy that blocks
+  private and metadata addresses. Each proxied fetch warns on stderr, `indexa doctor` warns while
+  it is set, and the value is never printed with its credentials. See docs/config.md.
+
 ### Fixed
 
 - **Web: streamed answers render once per frame and are announced when complete.** Job cards and

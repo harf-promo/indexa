@@ -507,16 +507,40 @@ Pack).
 enabled      = false  # allow pack add-url to fetch remote content (also: INDEXA_REMOTE_FETCH_ALLOW=1 per-run)
 timeout_secs = 30     # HTTP timeout (seconds) for a remote fetch
 max_retries  = 2      # retry attempts on transient HTTP failures (429/5xx/timeouts)
+# proxy_url  = "http://proxy.corp.example:3128"  # opt-in; unset by default (see below)
 ```
 
 > **Off by default** — fetching a URL reaches the network, so it must be explicitly enabled here
 > or via the environment variable.
 >
-> **No proxy for web pages.** A generic web-page fetch makes direct connections only and ignores
-> `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`: a proxy would resolve the target itself, out of the
-> SSRF guard's sight. Behind a mandatory outbound proxy that fetch fails, and the error names the
-> proxy variable it found. GitHub issue/PR URLs go through the GitHub API client and keep proxy
-> support.
+> **No ambient proxy for web pages.** By default a generic web-page fetch makes direct
+> connections only and ignores `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`: a proxy
+> would resolve the target itself, out of the SSRF guard's sight. Behind a mandatory outbound
+> proxy that fetch fails, and the error names the proxy variable it found. GitHub issue/PR URLs
+> go through the GitHub API client and keep proxy support.
+
+### `proxy_url` (opt-in)
+
+`proxy_url` routes `pack add-url` web-page fetches through one explicit `http://` or `https://`
+proxy (credentials as `http://user:pass@host:port` are accepted). It is unset by default and can
+only be set in `config.toml`: no environment variable turns it on, so a forgotten shell or agent
+`HTTP_PROXY` can never switch the guard off. One proxy carries every request and every redirect
+hop, and `NO_PROXY` is ignored, so no hop can fall back to an unchecked direct connection.
+`socks5://` is not supported.
+
+> **Security warning — `proxy_url` hands part of the SSRF check to the proxy.** With it set,
+> Indexa still refuses non-`http(s)` schemes, blocked IP literals (`127.0.0.1`,
+> `169.254.169.254`, RFC 1918, alternate notations), `localhost` / `.local` / cloud-metadata
+> names and the usual redirect cap, all before the proxy sees the request. **But the proxy
+> resolves target hostnames**, so a public name that resolves to `127.0.0.1` or
+> `169.254.169.254`, or a redirect to an internal hostname, reaches whatever the proxy allows,
+> and the response is cached into the Context Pack. Use `proxy_url` only with an egress proxy
+> that blocks private, loopback, link-local and metadata destination addresses; never point it
+> at a local debugging proxy or SSH tunnel.
+>
+> Every proxied fetch prints a warning to stderr, and `indexa doctor` shows a warning while it is
+> set. Both show only `scheme://host:port`: the value is never printed with its credentials, and
+> it is not part of the web UI's `GET /api/config` response.
 
 ---
 

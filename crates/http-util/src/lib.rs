@@ -377,8 +377,10 @@ pub fn ssrf_guarded_client(timeout_secs: u64) -> reqwest::Client {
     ssrf_guarded_client_with_lookup(timeout_secs, system_lookup())
 }
 
-fn ssrf_guarded_client_with_lookup(timeout_secs: u64, lookup: Lookup) -> reqwest::Client {
-    let policy = reqwest::redirect::Policy::custom(|attempt| {
+/// The redirect policy shared by the direct and the proxied user-URL clients, so they cannot
+/// drift: at most 5 hops, and every hop must pass [`validate_public_url`].
+fn ssrf_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
             return attempt.error("too many redirects (max 5)".to_owned());
         }
@@ -386,15 +388,67 @@ fn ssrf_guarded_client_with_lookup(timeout_secs: u64, lookup: Lookup) -> reqwest
             Ok(()) => attempt.follow(),
             Err(reason) => attempt.error(SsrfBlocked(reason)),
         }
-    });
+    })
+}
+
+fn ssrf_guarded_client_with_lookup(timeout_secs: u64, lookup: Lookup) -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .connect_timeout(std::time::Duration::from_secs(10))
-        .redirect(policy)
+        .redirect(ssrf_redirect_policy())
         .dns_resolver(SsrfGuardResolver { lookup })
         .no_proxy()
         .build()
         .expect("building SSRF-guarded reqwest client (rustls TLS init)")
+}
+
+/// Check an opt-in `[sources] proxy_url`: only `http://` or `https://` with a host. Returns the
+/// parsed URL and a display form with credentials, path and query stripped
+/// (`scheme://host:port`), safe to print. Error messages never echo the raw value, which may
+/// carry `user:pass@`.
+pub fn validate_proxy_url(raw: &str) -> Result<(reqwest::Url, String), String> {
+    let url = reqwest::Url::parse(raw.trim())
+        .map_err(|_| "[sources] proxy_url is not a valid URL".to_owned())?;
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "[sources] proxy_url scheme `{scheme}://` is not supported (use http:// or https://)"
+        ));
+    }
+    let host = url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "[sources] proxy_url has no host".to_owned())?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "[sources] proxy_url has no port".to_owned())?;
+    let display = format!("{scheme}://{host}:{port}");
+    Ok((url, display))
+}
+
+/// A reqwest client for fetching user-supplied URLs **through an explicit, operator-configured
+/// proxy** (`[sources] proxy_url`). It keeps the timeouts and the shared redirect policy, so a
+/// blocked IP literal, a `localhost`/`.local`/metadata name, a non-http(s) scheme or a 6th hop is
+/// refused locally, before the proxy sees it. It cannot pin DNS: the proxy resolves target
+/// hostnames, so a public name that resolves to a private address is the proxy's to block.
+/// `.no_proxy()` first drops every ambient `*_PROXY`/`NO_PROXY` variable; then the single
+/// `Proxy::all` (with no `NO_PROXY` list) carries every `http` and `https` request and hop, so no
+/// hop can fall back to an unguarded direct connection.
+pub fn ssrf_url_checked_proxy_client(
+    timeout_secs: u64,
+    proxy_url: &reqwest::Url,
+) -> Result<reqwest::Client, String> {
+    let proxy = reqwest::Proxy::all(proxy_url.clone())
+        .map_err(|_| "[sources] proxy_url cannot be used as a proxy".to_owned())?
+        .no_proxy(None);
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(ssrf_redirect_policy())
+        .no_proxy()
+        .proxy(proxy)
+        .build()
+        .map_err(|_| "building the proxied web-fetch client failed".to_owned())
 }
 
 /// HTTP status codes worth retrying — transient server errors and rate limits.
@@ -977,6 +1031,199 @@ mod tests {
                 "{label}: guarded client must never connect to refused redirect hop"
             );
         }
+    }
+
+    /// A stub HTTP forward proxy on 127.0.0.1 that answers its first `responses.len()`
+    /// connections, one request each, with the given status line + headers (body empty,
+    /// `Connection: close` added). Returns a clone of the listener (to check for later
+    /// connections), its port, and a handle yielding every request line it received, in order.
+    fn stub_proxy(
+        responses: Vec<String>,
+    ) -> (
+        std::net::TcpListener,
+        u16,
+        std::thread::JoinHandle<Vec<String>>,
+    ) {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = listener.try_clone().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            for head in responses {
+                let (stream, _) = server.accept().unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                write!(
+                    &stream,
+                    "{head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                lines.push(request_line);
+            }
+            lines
+        });
+        (listener, port, handle)
+    }
+
+    fn assert_no_more_connections(listener: &std::net::TcpListener, why: &str) {
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().map(|_| ()).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn proxy_url_validation_accepts_http_and_https_and_redacts_credentials() {
+        let (url, display) =
+            validate_proxy_url("http://svc_user:TopSecret123@proxy.corp.example:3128/p?tok=xyz")
+                .unwrap();
+        assert_eq!(display, "http://proxy.corp.example:3128");
+        assert_eq!(
+            url.username(),
+            "svc_user",
+            "credentials still reach reqwest"
+        );
+        assert_eq!(
+            validate_proxy_url("https://proxy.corp.example").unwrap().1,
+            "https://proxy.corp.example:443"
+        );
+        for bad in [
+            "socks5://svc_user:TopSecret123@proxy.corp.example:1080",
+            "socks5h://proxy.corp.example:1080",
+            "ftp://proxy.corp.example/",
+            "file:///tmp/proxy",
+            "http://",
+            "not a url TopSecret123",
+            "",
+        ] {
+            let err = validate_proxy_url(bad).unwrap_err();
+            assert!(
+                !err.contains("TopSecret123") && !err.contains("svc_user"),
+                "{bad}: error must not echo the raw value: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn proxied_client_sends_every_request_to_the_proxy_even_with_no_proxy_set() {
+        // `NO_PROXY=*` would make an env-configured proxy go direct; the explicit proxy ignores
+        // it. Only NO_PROXY is touched (never a *_PROXY), so a concurrent test can at worst lose
+        // an env proxy it never had.
+        let prev = std::env::var_os("NO_PROXY");
+        std::env::set_var("NO_PROXY", "*");
+        let (listener, port, server) = stub_proxy(vec!["HTTP/1.1 200 OK".to_owned()]);
+        let (proxy, _) = validate_proxy_url(&format!("http://127.0.0.1:{port}")).unwrap();
+        let client = ssrf_url_checked_proxy_client(5, &proxy).unwrap();
+        let resp = send_with_retry(|| client.get("http://docs.example.com/guide"), 0).await;
+        match prev {
+            Some(v) => std::env::set_var("NO_PROXY", v),
+            None => std::env::remove_var("NO_PROXY"),
+        }
+        assert_eq!(resp.unwrap().status(), 200);
+        assert_eq!(
+            server.join().unwrap(),
+            vec!["GET http://docs.example.com/guide HTTP/1.1\r\n".to_owned()],
+            "the absolute-form request reached the proxy; the client never resolved the target"
+        );
+        assert_no_more_connections(&listener, "exactly one request");
+    }
+
+    #[tokio::test]
+    async fn proxied_client_refuses_redirect_hops_to_blocked_targets_before_the_proxy_sees_them() {
+        let blocked = [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:7620/",
+            "http://10.0.0.5/",
+            "http://0x7f.1/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://localhost:7620/",
+            "http://printer.local/",
+            "http://metadata.google.internal/",
+            // reqwest never follows a non-http(s) Location (the policy is not even asked):
+            // the 302 comes back as-is, unfollowed.
+            "file:///etc/passwd",
+        ];
+        for target in blocked {
+            let (listener, port, server) =
+                stub_proxy(vec![format!("HTTP/1.1 302 Found\r\nLocation: {target}")]);
+            let (proxy, _) = validate_proxy_url(&format!("http://127.0.0.1:{port}")).unwrap();
+            let client = ssrf_url_checked_proxy_client(5, &proxy).unwrap();
+            match send_with_retry(|| client.get("http://docs.example.com/start"), 3).await {
+                Err(err) => assert!(
+                    is_ssrf_refusal(&err) || err.is_redirect(),
+                    "{target}: expected a local refusal, got: {err:?}"
+                ),
+                Ok(resp) => {
+                    assert!(target.starts_with("file:"), "{target}: was not refused");
+                    assert_eq!(resp.status(), 302, "{target}: returned unfollowed");
+                }
+            }
+            assert_eq!(
+                server.join().unwrap(),
+                vec!["GET http://docs.example.com/start HTTP/1.1\r\n".to_owned()],
+                "{target}"
+            );
+            assert_no_more_connections(
+                &listener,
+                &format!("{target}: the refused hop never reaches the proxy and is not retried"),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn proxied_client_keeps_the_shared_redirect_cap() {
+        // The shared policy refuses once 5 URLs have been visited: the initial request
+        // plus 4 followed hops reach the proxy, and the 5th Location is refused locally.
+        let hops: Vec<String> = (1..=5)
+            .map(|n| format!("HTTP/1.1 302 Found\r\nLocation: http://docs.example.com/h{n}"))
+            .collect();
+        let (listener, port, server) = stub_proxy(hops);
+        let (proxy, _) = validate_proxy_url(&format!("http://127.0.0.1:{port}")).unwrap();
+        let client = ssrf_url_checked_proxy_client(5, &proxy).unwrap();
+        let err = send_with_retry(|| client.get("http://docs.example.com/h0"), 3)
+            .await
+            .unwrap_err();
+        assert!(err.is_redirect(), "{err:?}");
+        assert!(format!("{err:?}").contains("too many redirects (max 5)"));
+        assert_eq!(
+            server.join().unwrap().len(),
+            5,
+            "initial request + 4 followed hops"
+        );
+        assert_no_more_connections(&listener, "the refused hop is not followed or retried");
+    }
+
+    #[tokio::test]
+    async fn proxied_client_errors_never_show_proxy_credentials() {
+        // A closed port: bind, read the port, drop the listener.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let (proxy, _) =
+            validate_proxy_url(&format!("http://svc_user:TopSecret123@127.0.0.1:{port}")).unwrap();
+        let client = ssrf_url_checked_proxy_client(5, &proxy).unwrap();
+        let err = send_with_retry(|| client.get("http://docs.example.com/guide"), 0)
+            .await
+            .unwrap_err();
+        let mut text = format!("{err} | {err:?}");
+        let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+        while let Some(e) = cur {
+            text.push_str(&format!(" | {e}"));
+            cur = e.source();
+        }
+        assert!(
+            !text.contains("TopSecret123") && !text.contains("svc_user"),
+            "{text}"
+        );
     }
 
     /// The [`SsrfBlocked`] reason inside `err`, not reqwest's own text. The client error's

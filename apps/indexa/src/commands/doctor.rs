@@ -161,6 +161,9 @@ pub(crate) async fn cmd_doctor(
     if let Some(line) = config_permission_line(&config_path, cfg.api_keys.has_any()) {
         println!("{line}");
     }
+    if let Some(line) = sources_proxy_line(&cfg.sources) {
+        println!("{line}");
+    }
     println!();
 
     // Blocking prerequisites for "can I index right now?" — filled by the Ollama probe.
@@ -662,11 +665,43 @@ fn apply_ollama_env_vars(vars: &[(&str, &str)]) {
     }
 }
 
+/// Warn when `[sources] proxy_url` is set: web-page fetches then let the proxy resolve target
+/// hostnames, so the local SSRF DNS pinning is off. Only the credential-free
+/// `scheme://host:port` is shown; an invalid value says so without echoing it.
+fn sources_proxy_line(sources: &indexa_core::config::SourcesConfig) -> Option<String> {
+    let raw = sources.proxy_url.as_deref()?;
+    Some(match indexa_http_util::validate_proxy_url(raw) {
+        Ok((_, display)) => format!(
+            "  ⚠️   sources.proxy_url = {display}: pack add-url web fetches go through this proxy, \
+             which resolves target hostnames, so local SSRF DNS pinning is inactive. Use it only \
+             with a proxy that blocks private, loopback and metadata addresses."
+        ),
+        Err(e) => format!("  ⚠️   {e}; pack add-url web fetches will fail until it is fixed"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
     use super::config_permission_line;
-    use super::{chunking_strategy_line, model_installed};
+    use super::{chunking_strategy_line, model_installed, sources_proxy_line};
+
+    #[test]
+    fn sources_proxy_line_is_silent_by_default_and_never_shows_credentials() {
+        let mut sources = indexa_core::config::SourcesConfig::default();
+        assert!(sources_proxy_line(&sources).is_none());
+        sources.proxy_url = Some("http://svc_user:TopSecret123@proxy.corp.example:3128".into());
+        let line = sources_proxy_line(&sources).unwrap();
+        assert!(line.contains("http://proxy.corp.example:3128"), "{line}");
+        assert!(
+            !line.contains("TopSecret123") && !line.contains("svc_user"),
+            "{line}"
+        );
+        sources.proxy_url = Some("socks5://svc_user:TopSecret123@proxy:1080".into());
+        let line = sources_proxy_line(&sources).unwrap();
+        assert!(line.contains("not supported"), "{line}");
+        assert!(!line.contains("TopSecret123"), "{line}");
+    }
 
     #[test]
     fn chunking_strategy_line_is_silent_at_default() {

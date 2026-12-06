@@ -95,7 +95,7 @@ impl Default for MemoryConfig {
 
 /// Settings for opt-in remote-source ingestion (`indexa pack add-url`). Off by default — fetching
 /// a URL reaches the network, so it must be explicitly enabled here or via `INDEXA_REMOTE_FETCH_ALLOW=1`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SourcesConfig {
     /// Allow `pack add-url` to fetch remote content. Also unlockable per-run with the
@@ -105,6 +105,14 @@ pub struct SourcesConfig {
     pub timeout_secs: u64,
     /// Retry attempts on transient HTTP failures (429/5xx/timeouts).
     pub max_retries: u32,
+    /// Opt-in outbound proxy (`http://` or `https://`) for generic web-page fetches. Unset (the
+    /// default) keeps direct connections with the local SSRF DNS pinning. When set, the proxy
+    /// resolves target hostnames, so it must block private/loopback/metadata destinations.
+    /// Deliberately config-file only: no environment variable turns it on. It may carry
+    /// `user:pass@` credentials, so it is never printed raw (see the `Debug` impl and
+    /// [`non_default_keys`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
 }
 
 impl Default for SourcesConfig {
@@ -113,7 +121,23 @@ impl Default for SourcesConfig {
             enabled: false,
             timeout_secs: 30,
             max_retries: 2,
+            proxy_url: None,
         }
+    }
+}
+
+// Hand-written so a credentialed `proxy_url` never reaches a `{:?}` log line.
+impl std::fmt::Debug for SourcesConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourcesConfig")
+            .field("enabled", &self.enabled)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("max_retries", &self.max_retries)
+            .field(
+                "proxy_url",
+                &self.proxy_url.as_ref().map(|_| "<set, redacted>"),
+            )
+            .finish()
     }
 }
 
@@ -1080,6 +1104,13 @@ fn diff_toml_values(
         }
         return;
     }
+    if prefix == "sources.proxy_url" {
+        // May embed `user:pass@` proxy credentials.
+        if actual != defaults {
+            out.push((prefix.to_owned(), "configured (value redacted)".to_owned()));
+        }
+        return;
+    }
     match (actual, defaults) {
         (toml::Value::Table(a), toml::Value::Table(d)) => {
             for (key, actual_val) in a {
@@ -1093,6 +1124,9 @@ fn diff_toml_values(
                     // A key present in `cfg` but absent from `Config::default()`'s serialization
                     // can't happen for a struct-derived Config (every field always serializes),
                     // but stay fail-open rather than panic if it ever does.
+                    None if path == "sources.proxy_url" => {
+                        out.push((path, "configured (value redacted)".to_owned()))
+                    }
                     None => out.push((path, display_toml_value(actual_val))),
                 }
             }
@@ -1429,6 +1463,28 @@ mod tests {
         assert!(keys.iter().any(|(k, _)| k == "api_keys"));
     }
 
+    #[test]
+    fn sources_proxy_url_defaults_off_and_is_never_printed_raw() {
+        assert!(Config::default().sources.proxy_url.is_none());
+        let parsed: Config = toml::from_str(
+            "[sources]\nproxy_url = \"http://svc_user:TopSecret123@proxy.corp.example:3128\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.sources.proxy_url.as_deref(),
+            Some("http://svc_user:TopSecret123@proxy.corp.example:3128")
+        );
+        let keys = non_default_keys(&parsed);
+        let joined: String = keys.iter().map(|(k, v)| format!("{k}={v};")).collect();
+        assert!(joined.contains("sources.proxy_url="), "{joined}");
+        assert!(
+            !joined.contains("TopSecret123") && !joined.contains("svc_user"),
+            "{joined}"
+        );
+        let debug = format!("{:?}", parsed.sources);
+        assert!(!debug.contains("TopSecret123") && !debug.contains("svc_user"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn save_writes_config_at_0600_and_tightens_existing() {
@@ -1736,6 +1792,7 @@ overlap = 50
         "sources.enabled",
         "sources.timeout_secs",
         "sources.max_retries",
+        "sources.proxy_url",
         "mcp.tool_profile",
         "graph.modules",
         "memory.retrieval",
