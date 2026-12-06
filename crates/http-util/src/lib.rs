@@ -949,7 +949,7 @@ async fn vet_target_dns(
         Err(_) => {
             return Err(unresolved(format!(
                 "timed out after {}s",
-                timeout.as_secs()
+                timeout.as_secs().max(1)
             )))
         }
     };
