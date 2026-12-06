@@ -158,7 +158,10 @@ pub(crate) async fn cmd_doctor(
     // basis, so this mostly confirms that succeeded; it only warns when the file is STILL loose
     // (e.g. the tighten itself failed — read-only mount, ownership mismatch).
     #[cfg(unix)]
-    if let Some(line) = config_permission_line(&config_path, cfg.api_keys.has_any()) {
+    if let Some(line) = config_permission_line(&config_path, cfg.holds_credentials()) {
+        println!("{line}");
+    }
+    if let Some(line) = sources_proxy_line(&cfg.sources) {
         println!("{line}");
     }
     println!();
@@ -577,13 +580,13 @@ fn config_permission_line(config_path: &std::path::Path, has_keys: bool) -> Opti
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
                 format!(
-                    "  ⚠️   {} is mode {mode:o} (group/other-readable) with API keys stored — \
+                    "  ⚠️   {} is mode {mode:o} (group/other-readable) with credentials stored (API keys or a proxy URL) — \
                      run: chmod 600 {}",
                     config_path.display(),
                     config_path.display()
                 )
             } else {
-                "  ✅  permissions 0600 (API keys protected)".to_owned()
+                "  ✅  permissions 0600 (stored credentials protected)".to_owned()
             }
         }
         Err(e) => format!("  ⚠️   could not check config file permissions: {e:#}"),
@@ -662,11 +665,51 @@ fn apply_ollama_env_vars(vars: &[(&str, &str)]) {
     }
 }
 
+/// Note when `[sources] proxy_url` is set: web-page fetches then tunnel through the proxy (pinned
+/// to the locally vetted IP), which must allow `CONNECT`. Only the credential-free
+/// `scheme://host:port` is shown; an invalid value says so without echoing it.
+fn sources_proxy_line(sources: &indexa_core::config::SourcesConfig) -> Option<String> {
+    let raw = sources.proxy_url.as_deref()?;
+    Some(match indexa_http_util::validate_proxy_url(raw) {
+        Ok((_, display)) => format!(
+            "  ⚠️   sources.proxy_url = {display}: pack add-url web fetches tunnel through this \
+             proxy with CONNECT to the locally checked IP (address pinned). The proxy must allow \
+             CONNECT, including to port 80 for http:// pages."
+        ),
+        Err(e) => format!("  ⚠️   {e}; pack add-url web fetches will fail until it is fixed"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
     use super::config_permission_line;
-    use super::{chunking_strategy_line, model_installed};
+    use super::{chunking_strategy_line, model_installed, sources_proxy_line};
+
+    #[test]
+    fn sources_proxy_line_is_silent_by_default_and_never_shows_credentials() {
+        let mut sources = indexa_core::config::SourcesConfig::default();
+        assert!(sources_proxy_line(&sources).is_none());
+        sources.proxy_url = Some("http://svc_user:TopSecret123@proxy.corp.example:3128".into());
+        let line = sources_proxy_line(&sources).unwrap();
+        assert!(line.contains("http://proxy.corp.example:3128"), "{line}");
+        assert!(
+            !line.contains("TopSecret123") && !line.contains("svc_user"),
+            "{line}"
+        );
+        sources.proxy_url = Some("socks5://svc_user:TopSecret123@proxy:1080".into());
+        let line = sources_proxy_line(&sources).unwrap();
+        assert!(
+            line.contains("must start with http:// or https://"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("TopSecret123")
+                && !line.contains("svc_user")
+                && !line.contains("socks5"),
+            "{line}"
+        );
+    }
 
     #[test]
     fn chunking_strategy_line_is_silent_at_default() {

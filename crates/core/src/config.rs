@@ -95,7 +95,7 @@ impl Default for MemoryConfig {
 
 /// Settings for opt-in remote-source ingestion (`indexa pack add-url`). Off by default — fetching
 /// a URL reaches the network, so it must be explicitly enabled here or via `INDEXA_REMOTE_FETCH_ALLOW=1`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SourcesConfig {
     /// Allow `pack add-url` to fetch remote content. Also unlockable per-run with the
@@ -105,6 +105,14 @@ pub struct SourcesConfig {
     pub timeout_secs: u64,
     /// Retry attempts on transient HTTP failures (429/5xx/timeouts).
     pub max_retries: u32,
+    /// Opt-in outbound proxy (`http://` or `https://`) for generic web-page fetches. Unset (the
+    /// default) keeps direct connections with the local SSRF DNS pinning. When set, the proxy
+    /// resolves target hostnames, so it must block private/loopback/metadata destinations.
+    /// Deliberately config-file only: no environment variable turns it on. It may carry
+    /// `user:pass@` credentials, so it is never printed raw (see the `Debug` impl and
+    /// [`non_default_keys`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
 }
 
 impl Default for SourcesConfig {
@@ -113,7 +121,23 @@ impl Default for SourcesConfig {
             enabled: false,
             timeout_secs: 30,
             max_retries: 2,
+            proxy_url: None,
         }
+    }
+}
+
+// Hand-written so a credentialed `proxy_url` never reaches a `{:?}` log line.
+impl std::fmt::Debug for SourcesConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourcesConfig")
+            .field("enabled", &self.enabled)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("max_retries", &self.max_retries)
+            .field(
+                "proxy_url",
+                &self.proxy_url.as_ref().map(|_| "<set, redacted>"),
+            )
+            .finish()
     }
 }
 
@@ -988,10 +1012,10 @@ pub fn load(path: &Path) -> Result<Config> {
         .with_context(|| format!("reading config: {}", path.display()))?;
 
     let cfg: Config =
-        toml::from_str(&text).with_context(|| format!("parsing config: {}", path.display()))?;
+        toml::from_str(&text).map_err(|e| toml_error_without_source(path, &text, &e))?;
 
     #[cfg(unix)]
-    if let Err(e) = tighten_key_file_perms(path, cfg.api_keys.has_any()) {
+    if let Err(e) = tighten_key_file_perms(path, cfg.holds_credentials()) {
         // Still fail-open — a permissions error must never block startup — but no longer
         // SILENT. Before this, a `let _ =` discarded the error, so a chmod that failed
         // (read-only filesystem, a file owned by another user, a restrictive mount) left a
@@ -1002,12 +1026,49 @@ pub fn load(path: &Path) -> Result<Config> {
         tracing::warn!(
             path = %path.display(),
             error = %e,
-            "config file contains API keys but could not be tightened to 0600 — it stays \
-             readable beyond its owner; run `indexa doctor` for the current mode"
+            "config file contains credentials (API keys or a proxy URL) but could not be \
+             tightened to 0600 — it stays readable beyond its owner; run `indexa doctor` for the \
+             current mode"
         );
     }
 
     Ok(cfg)
+}
+
+/// A config parse error that never quotes the file. The TOML parser's `Display` prints the
+/// offending source line, and its message can embed the offending value (serde formats a
+/// wrong-typed string with `Debug`, escapes included); either can hold an API key or a
+/// credentialed `proxy_url`, and the CLI and `GET /api/config` both print the error chain. So
+/// this reports only the path, the line and column, and a fixed diagnostic: no parser text.
+fn toml_error_without_source(path: &Path, text: &str, err: &toml::de::Error) -> anyhow::Error {
+    let at = err
+        .span()
+        .map(|span| {
+            let before = &text[..span.start.min(text.len())];
+            let line = before.matches('\n').count() + 1;
+            let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+            format!(" at line {line}, column {col}")
+        })
+        .unwrap_or_default();
+    anyhow::anyhow!(
+        "parsing config: {}{at}: invalid TOML, or a value of the wrong type or an unknown \
+         option for that setting (the value is not shown because it may be a credential)",
+        path.display()
+    )
+}
+
+impl Config {
+    /// Does this config hold anything that must stay readable only by its owner: a stored API
+    /// key, or any `[sources] proxy_url` (it may carry `user:pass@`, and a malformed value is
+    /// not reliably parseable, so any non-empty value counts)?
+    pub fn holds_credentials(&self) -> bool {
+        self.api_keys.has_any()
+            || self
+                .sources
+                .proxy_url
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
+    }
 }
 
 /// Re-tighten a config file that holds API keys to `0600`, returning whether a change was
@@ -1080,6 +1141,13 @@ fn diff_toml_values(
         }
         return;
     }
+    if prefix == "sources.proxy_url" {
+        // May embed `user:pass@` proxy credentials.
+        if actual != defaults {
+            out.push((prefix.to_owned(), "configured (value redacted)".to_owned()));
+        }
+        return;
+    }
     match (actual, defaults) {
         (toml::Value::Table(a), toml::Value::Table(d)) => {
             for (key, actual_val) in a {
@@ -1093,6 +1161,9 @@ fn diff_toml_values(
                     // A key present in `cfg` but absent from `Config::default()`'s serialization
                     // can't happen for a struct-derived Config (every field always serializes),
                     // but stay fail-open rather than panic if it ever does.
+                    None if path == "sources.proxy_url" => {
+                        out.push((path, "configured (value redacted)".to_owned()))
+                    }
                     None => out.push((path, display_toml_value(actual_val))),
                 }
             }
@@ -1429,6 +1500,92 @@ mod tests {
         assert!(keys.iter().any(|(k, _)| k == "api_keys"));
     }
 
+    #[test]
+    fn sources_proxy_url_defaults_off_and_is_never_printed_raw() {
+        assert!(Config::default().sources.proxy_url.is_none());
+        let parsed: Config = toml::from_str(
+            "[sources]\nproxy_url = \"http://svc_user:TopSecret123@proxy.corp.example:3128\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.sources.proxy_url.as_deref(),
+            Some("http://svc_user:TopSecret123@proxy.corp.example:3128")
+        );
+        let keys = non_default_keys(&parsed);
+        let joined: String = keys.iter().map(|(k, v)| format!("{k}={v};")).collect();
+        assert!(joined.contains("sources.proxy_url="), "{joined}");
+        assert!(
+            !joined.contains("TopSecret123") && !joined.contains("svc_user"),
+            "{joined}"
+        );
+        let debug = format!("{:?}", parsed.sources);
+        assert!(!debug.contains("TopSecret123") && !debug.contains("svc_user"));
+    }
+
+    #[test]
+    fn any_proxy_url_counts_as_a_credential_for_file_permissions() {
+        assert!(!Config::default().holds_credentials());
+        let mut cfg = Config::default();
+        // Even a malformed value (no scheme, so no parseable userinfo) counts.
+        cfg.sources.proxy_url = Some("svc_user:TopSecret123@proxy.corp.example:3128".to_owned());
+        assert!(cfg.holds_credentials());
+        cfg.sources.proxy_url = Some("  ".to_owned());
+        assert!(!cfg.holds_credentials());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_tightens_a_loose_config_holding_only_a_proxy_url() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("indexa-cfg-proxy-perm-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            "[sources]\nproxy_url = \"http://svc_user:TopSecret123@proxy.corp.example:3128\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        load(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "proxy-only config re-tightened, got {mode:o}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_parse_errors_never_quote_the_file() {
+        let dir = std::env::temp_dir().join(format!("indexa-cfg-parse-err-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for bad in [
+            // An unterminated string on a credentialed proxy entry.
+            "[sources]\nproxy_url = \"http://svc_user:TopSecret123@proxy.corp.example:3128\n",
+            // A value of the wrong type.
+            "[sources]\nproxy_url = [\"http://svc_user:TopSecret123@proxy.corp.example\"]\n",
+            "[api_keys]\nopenai = sk-TopSecret123\n",
+            "[sources]\ntimeout_secs = \"svc_user:TopSecret123\"\n",
+            // Escaped quotes around the secret must not end any redaction early.
+            "[sources]\ntimeout_secs = \"a\\\"TopSecret123\\\" svc_user\"\n",
+            "[sources]\ntimeout_secs = 'it`s \"svc_user:TopSecret123'\n",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            let err = load(&path).unwrap_err();
+            let text = format!("{err:#} | {err:?}");
+            assert!(
+                !text.contains("TopSecret123") && !text.contains("svc_user"),
+                "{bad:?}: {text}"
+            );
+            assert!(
+                text.contains("parsing config:") && text.contains("line 2"),
+                "{text}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn save_writes_config_at_0600_and_tightens_existing() {
@@ -1736,6 +1893,7 @@ overlap = 50
         "sources.enabled",
         "sources.timeout_secs",
         "sources.max_retries",
+        "sources.proxy_url",
         "mcp.tool_profile",
         "graph.modules",
         "memory.retrieval",
