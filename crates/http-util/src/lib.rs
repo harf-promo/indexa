@@ -688,19 +688,25 @@ impl PinnedProxy {
     }
 
     /// [`Self::send_once`] with [`send_with_retry`]'s policy: retryable statuses and transient
-    /// failures are retried, each attempt within the configured timeout, always to the same vetted
-    /// addresses. Returns the response and the attempt's deadline (which the body read keeps).
+    /// failures are retried, with the first attempt sharing the DNS lookup's deadline and later
+    /// attempts each within the configured timeout, always to the same vetted addresses. Returns
+    /// the response and the attempt's deadline (which the body read keeps).
     async fn send_with_retry(
         &self,
         target: &reqwest::Url,
         addrs: &[std::net::IpAddr],
         user_agent: &str,
         max_retries: u32,
+        first_deadline: tokio::time::Instant,
     ) -> Result<(http::Response<hyper::body::Incoming>, tokio::time::Instant), ProxiedFetchError>
     {
         let mut attempt = 0u32;
         loop {
-            let deadline = tokio::time::Instant::now() + self.timeout;
+            let deadline = if attempt == 0 {
+                first_deadline
+            } else {
+                tokio::time::Instant::now() + self.timeout
+            };
             let result =
                 match tokio::time::timeout_at(deadline, self.send_once(target, addrs, user_agent))
                     .await
@@ -865,12 +871,13 @@ pub fn system_target_lookup() -> TargetLookup {
 /// GET a user-supplied `url` through `proxy`, following redirects here so every URL in the chain
 /// gets the full local check: [`validate_public_url`], then, for a host name, a local lookup
 /// (within the configured timeout) whose every address must pass [`vet_resolved`]. A name that
-/// does not resolve locally is refused (fail closed). The connection is then **pinned** to those
-/// vetted addresses: the proxy only ever sees `CONNECT <ip>:<port>`, never the host name, so it
-/// cannot resolve the name again and reach a different (private) address. Retries reuse the same
-/// vetted addresses. At most [`MAX_REDIRECT_REQUESTS`] URLs are requested; each hop opens a fresh
-/// tunnel, so an authenticating proxy gets its credentials on every hop. The returned response's
-/// body read is bounded by the same per-attempt timeout.
+/// does not resolve locally is refused (fail closed). DNS lookup and the first connection
+/// attempt share one timeout budget. The connection is then **pinned** to those vetted addresses:
+/// the proxy only ever sees `CONNECT <ip>:<port>`, never the host name, so it cannot resolve the
+/// name again and reach a different (private) address. Retries reuse the same vetted addresses. At
+/// most [`MAX_REDIRECT_REQUESTS`] URLs are requested; each hop opens a fresh tunnel, so an
+/// authenticating proxy gets its credentials on every hop. The returned response's body read is
+/// bounded by the same per-attempt timeout.
 pub async fn proxied_get_vetted(
     proxy: &PinnedProxy,
     url: &str,
@@ -883,9 +890,11 @@ pub async fn proxied_get_vetted(
     let mut requested = 0usize;
     loop {
         validate_public_url(&current).map_err(ProxiedFetchError::Refused)?;
-        let addrs = vet_target_dns(&current, &lookup, proxy.timeout).await?;
+        let deadline = tokio::time::Instant::now() + proxy.timeout;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let addrs = vet_target_dns(&current, &lookup, remaining).await?;
         let (resp, deadline) = proxy
-            .send_with_retry(&current, &addrs, user_agent, max_retries)
+            .send_with_retry(&current, &addrs, user_agent, max_retries, deadline)
             .await?;
         requested += 1;
         let followed = matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308);
@@ -1883,6 +1892,37 @@ mod tests {
         assert!(err.to_string().contains("timed out after 1s"), "{err}");
         assert!(server.join().unwrap().is_empty());
         assert_no_more_connections(&listener, "an unvetted target never reaches the proxy");
+    }
+
+    #[tokio::test]
+    async fn proxied_fetch_shares_timeout_budget_with_local_lookup() {
+        let port = split_body_proxy(std::time::Duration::from_secs(8));
+        let (proxy, _) = validate_proxy_url(&format!("http://127.0.0.1:{port}")).unwrap();
+        let lookup: Lookup = std::sync::Arc::new(|_host: String| {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                Ok(vec!["93.184.216.34".parse().unwrap()])
+            })
+        });
+        let started = std::time::Instant::now();
+        let resp = proxied_get_vetted(
+            &pinned_proxy(1, &proxy).unwrap(),
+            "http://docs.example.com/",
+            "t",
+            0,
+            lookup,
+        )
+        .await
+        .unwrap();
+        let err = read_body_capped(resp, 1024, "page").await.unwrap_err();
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected the shared deadline to bound the body read: {err}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "DNS time must count against the fetch budget"
+        );
     }
 
     /// A one-connection CONNECT stub whose origin sends the headers and half of a 10-byte body,
